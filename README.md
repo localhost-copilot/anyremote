@@ -815,8 +815,8 @@ Releases are built by GitHub Actions. `.github/workflows/ci.yml` tests and
 builds every push and pull request on the `xcode-27` runner.
 `publish-release.sh` checks the release (notes present, clean tree, commit
 on `origin/main`, new tag) and pushes the tag; `.github/workflows/release.yml`
-then waits for approval in the `release` environment (deployments from `v*`
-tags only, a required reviewer), the only place holding the signing
+then runs in the `release` environment (deployments from `v*` tags only,
+no approval), the only place holding the signing
 identity (`SIGNING_P12`, `SIGNING_P12_PASSWORD`; put there by
 `scripts/upload-signing-secrets.sh`). It imports the identity into a
 keychain of its own, tests, builds with `scripts/release-assets.sh`, attests

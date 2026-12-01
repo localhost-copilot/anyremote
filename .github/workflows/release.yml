@@ -1,7 +1,8 @@
 name: Release
 
-# Pushed by scripts/publish-release.sh. The job waits for approval in the
-# "release" environment, which alone holds the signing identity.
+# Pushed by scripts/publish-release.sh. The job runs in the "release"
+# environment, which alone holds the signing identity and deploys from v*
+# tags only; it needs no approval, so pushing the tag publishes the release.
 on:
   push:
     tags: ['v*']

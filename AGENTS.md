@@ -97,7 +97,7 @@ swift test --package-path Packages/AnyRemoteKit
 - A GitHub release is tagged `v<version>` and carries that zip and
   `AnyRemote-update.json`. Write `docs/releases/<version>.md` and `.json`,
   then `scripts/publish-release.sh` pushes the tag and the Release workflow
-  publishes it after approval.
+  publishes it.
 
 ## Never
 

@@ -3,7 +3,6 @@
 #
 #   scripts/publish-release.sh          check, then tag the release commit and push the tag;
 #                                       the Release workflow builds, signs and publishes it
-#                                       once approved in the "release" environment
 #   scripts/publish-release.sh --local  build, sign and publish from this Mac instead
 #                                       (needs the signing identity here; GH = GitHub CLI)
 set -euo pipefail
@@ -32,5 +31,5 @@ if [[ "${1:-}" == "--local" ]]; then
     "$GH" release create "$TAG" "build/dist/AnyRemote-$VERSION.zip" build/dist/AnyRemote-update.json \
         --verify-tag --latest --title "AnyRemote $VERSION" --notes-file "build/dist/release-notes-$VERSION.md"
 else
-    echo "pushed $TAG: approve the Release workflow's deployment on GitHub to publish it"
+    echo "pushed $TAG: the Release workflow builds, signs and publishes it"
 fi
