@@ -64,6 +64,11 @@ public enum VideoFragmenter {
 
     public static func parse(_ datagram: Data) throws -> (VideoFragmentHeader, Data) {
         var reader = ByteReader(datagram)
+        let header = try readHeader(&reader)
+        return (header, reader.rest())
+    }
+
+    static func readHeader(_ reader: inout ByteReader) throws -> VideoFragmentHeader {
         let version = try reader.u8()
         guard version == VideoFragmentHeader.version else { throw WireError.unsupportedVersion(version) }
         let kind = try reader.u8()
@@ -77,7 +82,7 @@ public enum VideoFragmenter {
         guard header.fragmentCount > 0, header.fragmentIndex < header.fragmentCount else {
             throw WireError.invalidField("fragment index")
         }
-        return (header, reader.rest())
+        return header
     }
 }
 
@@ -85,7 +90,8 @@ public enum VideoFragmenter {
 ///
 /// Policy is latest-wins: once a frame completes, any older incomplete frame
 /// is abandoned and reported as dropped so the receiver can request a
-/// keyframe. Frames older than the last delivered one are ignored.
+/// keyframe. An eviction also advances the loss watermark so late fragments
+/// cannot revive a frame the receiver has already counted as lost.
 public struct VideoReassembler: Sendable {
     public struct Output: Equatable, Sendable {
         public var frames: [(sequence: UInt32, data: Data)]
@@ -102,68 +108,123 @@ public struct VideoReassembler: Sendable {
     }
 
     private struct Partial {
-        var fragments: [Data?]
-        var received: Int
+        private(set) var datagrams: [Data?]
+        private(set) var received = 0
+        private(set) var retainedBytes = 0
+
+        init(fragmentCount: Int) {
+            datagrams = Array(repeating: nil, count: fragmentCount)
+        }
+
+        mutating func append(_ datagram: Data, at index: Int) -> Bool {
+            datagrams[index] = datagram
+            received += 1
+            retainedBytes += datagram.count
+            return received == datagrams.count
+        }
+
+        func assemble() -> Data {
+            var frame = Data()
+            let headerSize = VideoFragmentHeader.size
+            frame.reserveCapacity(retainedBytes - received * headerSize)
+            for datagram in datagrams {
+                frame.append(datagram!.dropFirst(headerSize))
+            }
+            return frame
+        }
     }
 
     public let streamID: UInt16
     public let maximumPendingFrames: Int
+    /// Budget for retained datagrams, including their headers.
+    public let maximumPendingBytes: Int
+    /// Bounds fragment tables independently of their payload.
+    public let maximumFragmentsPerFrame: Int
     private var partials: [UInt32: Partial] = [:]
-    private var lastDelivered: UInt32?
+    private var retainedBytes = 0
+    /// Every sequence through this point was delivered or accounted for as lost.
+    private var lastResolved: UInt32?
 
-    public init(streamID: UInt16, maximumPendingFrames: Int = 8) {
+    public init(streamID: UInt16, maximumPendingFrames: Int = 8,
+                maximumPendingBytes: Int = 16 * 1024 * 1024, maximumFragmentsPerFrame: Int = 16_384) {
         precondition(maximumPendingFrames > 0)
+        precondition(maximumPendingBytes > VideoFragmentHeader.size)
+        precondition((1...Int(UInt16.max)).contains(maximumFragmentsPerFrame))
         self.streamID = streamID
         self.maximumPendingFrames = maximumPendingFrames
+        self.maximumPendingBytes = maximumPendingBytes
+        self.maximumFragmentsPerFrame = maximumFragmentsPerFrame
     }
 
     public var pendingFrameCount: Int { partials.count }
 
     public mutating func accept(_ datagram: Data) throws -> Output {
-        let (header, payload) = try VideoFragmenter.parse(datagram)
-        guard header.streamID == streamID else { return .empty }
+        var reader = ByteReader(datagram)
+        let header = try VideoFragmenter.readHeader(&reader)
         let sequenceNumber = header.frameSequence
-        if let lastDelivered, !sequence(lastDelivered, isBefore: sequenceNumber) {
-            return .empty
+        guard header.streamID == streamID, admits(sequenceNumber) else { return .empty }
+        let fragmentCount = Int(header.fragmentCount)
+        let index = Int(header.fragmentIndex)
+
+        if let partial = partials[sequenceNumber] {
+            guard partial.datagrams.count == fragmentCount else {
+                throw WireError.invalidField("inconsistent fragment count")
+            }
+            if partial.datagrams[index] != nil { return .empty }
+        }
+        guard fragmentCount <= maximumFragmentsPerFrame, datagram.count <= maximumPendingBytes else {
+            throw WireError.oversized
         }
 
         var dropped: UInt32 = 0
-        var partial = partials[sequenceNumber]
-            ?? Partial(fragments: Array(repeating: nil, count: Int(header.fragmentCount)), received: 0)
-        guard partial.fragments.count == Int(header.fragmentCount) else {
-            throw WireError.invalidField("inconsistent fragment count")
-        }
-        let index = Int(header.fragmentIndex)
-        if partial.fragments[index] == nil {
-            partial.fragments[index] = payload
-            partial.received += 1
-        }
-
-        guard partial.received == partial.fragments.count else {
-            partials[sequenceNumber] = partial
-            if partials.count > maximumPendingFrames,
-               let oldest = partials.keys.min(by: { sequence($0, isBefore: $1) }) {
-                partials.removeValue(forKey: oldest)
-                dropped += 1
+        let needsPendingSlot = fragmentCount > 1 && partials[sequenceNumber] == nil
+        let remainingBudget = maximumPendingBytes - datagram.count
+        while (needsPendingSlot && partials.count >= maximumPendingFrames) || retainedBytes > remainingBudget {
+            let oldest = oldestPending()!
+            let abandon = sequence(sequenceNumber, isBefore: oldest) ? sequenceNumber : oldest
+            dropped += resolve(through: abandon, delivered: false)
+            if abandon == sequenceNumber {
+                return Output(frames: [], droppedFrameCount: dropped)
             }
-            return Output(frames: [], droppedFrameCount: dropped)
         }
 
-        partials.removeValue(forKey: sequenceNumber)
-        var frame = Data()
-        frame.reserveCapacity(partial.fragments.reduce(0) { $0 + ($1?.count ?? 0) })
-        for fragment in partial.fragments { frame.append(fragment!) }
+        let complete = partials[sequenceNumber, default: Partial(fragmentCount: fragmentCount)].append(datagram, at: index)
+        retainedBytes += datagram.count
+        guard complete else {
+            return dropped == 0 ? .empty : Output(frames: [], droppedFrameCount: dropped)
+        }
 
-        // Every frame between the previous delivery and this one is lost,
-        // including any still-incomplete older partials.
-        if let lastDelivered {
-            dropped = sequenceNumber &- lastDelivered &- 1
+        let completed = partials[sequenceNumber]!
+        dropped += resolve(through: sequenceNumber, delivered: true)
+        return Output(frames: [(sequenceNumber, completed.assemble())], droppedFrameCount: dropped)
+    }
+
+    private func admits(_ candidate: UInt32) -> Bool {
+        if let lastResolved { return sequence(lastResolved, isBefore: candidate) }
+        if partials[candidate] != nil { return true }
+        guard let oldest = oldestPending() else { return true }
+        // Before the first resolution, all pending frames must fit inside a
+        // half-range. Otherwise even the oldest pending frame is ambiguous.
+        return sequence(oldest, isBefore: candidate)
+            || (sequence(candidate, isBefore: oldest) && partials.keys.allSatisfy { sequence(candidate, isBefore: $0) })
+    }
+
+    private func oldestPending() -> UInt32? {
+        partials.keys.min(by: { sequence($0, isBefore: $1) })
+    }
+
+    private mutating func resolve(through sequenceNumber: UInt32, delivered: Bool) -> UInt32 {
+        let previous = lastResolved
+        lastResolved = sequenceNumber
+        var earlierPartials: UInt32 = 0
+        for id in partials.keys where id == sequenceNumber || sequence(id, isBefore: sequenceNumber) {
+            if id != sequenceNumber { earlierPartials += 1 }
+            retainedBytes -= partials.removeValue(forKey: id)!.retainedBytes
         }
-        for key in partials.keys where sequence(key, isBefore: sequenceNumber) {
-            partials.removeValue(forKey: key)
-        }
-        lastDelivered = sequenceNumber
-        return Output(frames: [(sequenceNumber, frame)], droppedFrameCount: dropped)
+        // Count the gap here, including losses skipped by eviction. Before
+        // the first resolution we can count known partials only.
+        let resolved = previous.map { sequenceNumber &- $0 } ?? (earlierPartials + 1)
+        return delivered ? resolved - 1 : resolved
     }
 }
 

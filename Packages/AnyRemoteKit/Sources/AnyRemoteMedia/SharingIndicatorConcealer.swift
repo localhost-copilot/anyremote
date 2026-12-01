@@ -16,16 +16,18 @@ import CoreVideo
 /// outside the window.)
 public enum SharingIndicatorConcealer {
     /// Fills `rect` (buffer pixels, top-left origin) in place. Supports the
-    /// capture formats: 8-bit bi-planar 4:4:4 and BGRA. The caller must own
+    /// capture formats: 8-bit bi-planar YCbCr and BGRA. The caller must own
     /// the buffer until encoding (SCK's buffers are ours until released).
     public static func conceal(_ rect: CGRect, in pixelBuffer: CVPixelBuffer) {
         let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        let planes: [(index: Int?, bytesPerPixel: Int)]
+        let planes: [(index: Int?, bytesPerPixel: Int, sampleScale: CGFloat)]
         switch format {
         case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange, kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
-            planes = [(0, 1), (1, 2)]
+            planes = [(0, 1, 1), (1, 2, 1)]
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+            planes = [(0, 1, 1), (1, 2, 0.5)]
         case kCVPixelFormatType_32BGRA:
-            planes = [(nil, 4)]
+            planes = [(nil, 4, 1)]
         default:
             return
         }
@@ -46,7 +48,9 @@ public enum SharingIndicatorConcealer {
                 bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
             }
             guard let base else { continue }
-            fill(rect, base: base.assumingMemoryBound(to: UInt8.self), width: width, height: height,
+            let planeRect = plane.sampleScale == 1 ? rect
+                : rect.applying(CGAffineTransform(scaleX: plane.sampleScale, y: plane.sampleScale))
+            fill(planeRect, base: base.assumingMemoryBound(to: UInt8.self), width: width, height: height,
                  bytesPerRow: bytesPerRow, bytesPerPixel: plane.bytesPerPixel)
         }
     }

@@ -2,8 +2,7 @@ import Foundation
 import Testing
 @testable import AnyRemoteWire
 
-/// The viewer's screens are optional additions to `authenticate` and
-/// `focus`, so viewers and hosts from before them still understand each other.
+/// Optional additions on the sealed control channel preserve compatibility.
 @Suite struct AuthenticateMessageTests {
     private let screen = ViewerScreen(id: 2, size: CGSize(width: 1920, height: 1080))
 
@@ -57,5 +56,35 @@ import Testing
         let focus = try JSONDecoder().decode(OldMessage.self, from: ControlCoding.encode(
             ControlMessage.focus(streamID: 9, screen: screen)))
         #expect(focus.focus?.streamID == 9)
+    }
+
+    @Test func videoCapabilitiesAreCompatibleBothWays() throws {
+        // The previous synthesized enum understands the screen but has no
+        // capability field. Exercise its real Codable shape in both directions.
+        enum PreviousMessage: Codable, Equatable {
+            case authenticate(viewerName: String, takeOver: Bool, screen: ViewerScreen?)
+        }
+        let previous = PreviousMessage.authenticate(viewerName: "mini", takeOver: true, screen: screen)
+        let withoutCapabilities = ControlMessage.authenticate(viewerName: "mini", takeOver: true, screen: screen)
+        let oldBytes = try ControlCoding.encode(previous)
+        #expect(try ControlCoding.decode(ControlMessage.self, from: oldBytes) == withoutCapabilities)
+        let currentWithoutCapabilities = try JSONSerialization.jsonObject(
+            with: ControlCoding.encode(withoutCapabilities)) as? NSDictionary
+        #expect(currentWithoutCapabilities == (try JSONSerialization.jsonObject(with: oldBytes) as? NSDictionary))
+
+        let mainOnly = ControlMessage.authenticate(
+            viewerName: "mini", takeOver: true, screen: screen,
+            videoCapabilities: VideoCapabilities(supportsHEVC444: false, supportsHEVCAlpha: false))
+        let newBytes = try ControlCoding.encode(mainOnly)
+        #expect(try ControlCoding.decode(PreviousMessage.self, from: newBytes) == previous)
+        #expect(try ControlCoding.decode(ControlMessage.self, from: newBytes) == mainOnly)
+    }
+
+    @Test func videoCapabilitiesAcknowledgementIsOptional() throws {
+        let oldBytes = Data(#"{"hostID":"mac","hostName":"mini","datagramPort":47800,"displays":[],"missingPermissions":[]}"#.utf8)
+        var welcome = try ControlCoding.decode(HostWelcome.self, from: oldBytes)
+        #expect(welcome.videoCapabilitiesHonored == nil)
+        welcome.videoCapabilitiesHonored = true
+        #expect(try ControlCoding.decode(HostWelcome.self, from: ControlCoding.encode(welcome)) == welcome)
     }
 }

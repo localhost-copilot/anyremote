@@ -257,10 +257,10 @@ Mirrors and desktops can be open at the same time.
 ### Several viewers
 
 Up to four Macs can be connected to one Mac at once, and each can see and
-control it. Viewers of the same display share one capture and one encode,
-so a second viewer costs the host almost nothing. The first viewer leads:
-its window size sets the dynamic resolution (the others see it scaled), and
-the stream runs at the bit rate the slowest viewer's network allows. A fifth
+control it. Viewers of the same display and video format share one capture
+and one encode, so a second Mac viewer costs the host almost nothing. The
+first viewer's window sets the display's dynamic resolution. Each encode
+runs at the bit rate the slowest viewer of that format can sustain. A fifth
 viewer can only get in by taking over, which ends the longest-connected
 session.
 
@@ -482,8 +482,8 @@ nothing behind.
 
 ```
 host                                                viewer
-SCK window or display capture (444f / BGRA+alpha)
- → VTCompressionSession HEVC RExt 4:4:4 or HEVC+alpha
+SCK window or display capture (444f / 420f / BGRA)
+ → VTCompressionSession HEVC RExt 4:4:4, Main 4:2:0 or HEVC with alpha
    (desktops: four strips, one session each)
  → EncodedVideoFrame → fragments
  → AES-GCM datagram envelope ──── UDP ────→ replay check → VideoReassembler
@@ -505,6 +505,16 @@ AnyRemote Microphone ← feed ← jitter buffer ←── UDP ── AAC-ELD ←
   never retransmitted; the reassembler keeps only the newest frame, and an
   abandoned frame triggers a rate-limited keyframe request for that stream
   (for a desktop, that strip).
+- **Decoder capabilities** — an optional `authenticate.videoCapabilities`
+  contains `supportsHEVC444` and `supportsHEVCAlpha`. When the first is
+  false, the host sends opaque windows and desktops as 8-bit HEVC Main
+  4:2:0. Child windows and popups still use HEVC with alpha. Viewers that
+  cannot composite alpha can decode their Main 4:2:0 base layer. When
+  capabilities are absent, the host uses its original Mac formats. A host
+  that honors an advertisement returns `videoCapabilitiesHonored: true`
+  in `welcome`. Older hosts omit it, so Main-only viewers can ask users
+  to update the Mac before opening video. Both additions are optional on
+  protocol 24.
 - **Strips** — a desktop goes out as four horizontal strips, like Apple
   Screen Sharing's tiles: one capture, a GPU blit of the strips
   ScreenCaptureKit reports as changed, one HEVC session and stream ID per
@@ -512,10 +522,10 @@ AnyRemote Microphone ← feed ← jitter buffer ←── UDP ── AAC-ELD ←
   whole: one host frame's strips are in the encoders at a time. The viewer
   shows a host frame once all its strips are decoded (or, after a loss,
   when the next frame starts or 33 ms pass), so a frame never shows half old.
-- **Sessions** — each viewer has its own session and keys. A display
-  stream is shared: one capture and encode, an audience of sessions, each
-  sealing the same datagrams with its own key. Stream IDs are unique across
-  sessions.
+- **Sessions** — each viewer has its own session and keys. There is one
+  capture and encode per display and format. Viewers of that format seal
+  the same datagrams with their own keys. Both formats follow one desktop
+  size when an audience needs both. Stream IDs are unique across sessions.
 - **Sound** — while the viewer asks for it (`audio(enabled:)`) and shows
   something, the host taps the scope's processes with Core Audio process
   taps: one private tap per audio process whose PID, or responsible process
@@ -815,7 +825,7 @@ open AnyRemote.xcodeproj            # or build from the command line:
 xcodebuild -project AnyRemote.xcodeproj -scheme AnyRemote -configuration Debug \
     -derivedDataPath build CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
 
-swift test --package-path Packages/AnyRemoteKit     # 171 tests incl. VT and AAC-ELD round trips and network sessions
+swift test --package-path Packages/AnyRemoteKit     # 189 tests incl. VT and AAC-ELD round trips and network sessions
 swift build -c release --package-path Packages/AnyRemoteKit --product anyremote-bench
 Packages/AnyRemoteKit/.build/release/anyremote-bench --network --synthetic 940x700 --seconds 6
 Packages/AnyRemoteKit/.build/release/anyremote-bench --tiles [--strips 4]   # full frame vs strips
@@ -911,8 +921,8 @@ against this Mac's own host service unless `--connect` is given.
   pairing code
 - `--connect host[:port] --pair [--pair-code-file PATH] [--pair-typo]` —
   pairs with that Mac first, typing the code from the file
-  (`anyremote-bench --host` writes the code it shows to
-  `$TMPDIR/anyremote-bench/pairing-code`), first a wrong one with
+  (`anyremote-bench --host` writes its code to `$ANYREMOTE_HOME/pairing-code`,
+  or `$TMPDIR/anyremote-bench/pairing-code` by default), first a wrong one with
   `--pair-typo`; without a file, type it in the pane. The key is kept in
   `ANYREMOTE_HOME`, so later runs connect without `--pair`.
 - `--synthetic 940x700 [--resize-test] [--display-test]`
@@ -939,7 +949,8 @@ against this Mac's own host service unless `--connect` is given.
   screen, ends it again; use two Macs.
 - `--launch <app>` / `--quit <app>` — through the Apps list
 - `--desktop [--display <n>] [--fullscreen]` — the host's full desktop; checks
-  that a pointer move lands on the matching display point.
+  that a pointer move lands on the matching display point. Use
+  `--no-input-test` to skip the pointer move during playback checks.
   `--test-display WxH` shows a virtual display made for the test;
   `--desktop-size 1280x720,1600x1000,off` then resizes the window through
   those sizes and prints the display list after each. `--shortcut-test`
@@ -980,6 +991,8 @@ Environment:
   frame pacing; `capgap`/`pregap`: host and local frame intervals; `hitch`:
   frames shown a refresh late although sent on time).
 - `ANYREMOTE_STATS=1` starts with the statistics panel on (the switch then can't turn it off).
+- `ANYREMOTE_HEVC_MAIN=1` makes AnyRemote Dev request HEVC Main 4:2:0 for
+  windows and desktops, as a viewer without RExt or alpha support would.
 - `ANYREMOTE_HOME=<dir>` uses a separate settings directory.
 - `ANYREMOTE_PASTEBOARD=<name>` shares a pasteboard of that name instead of
   the clipboard, so a host and a viewer on one Mac each have their own and

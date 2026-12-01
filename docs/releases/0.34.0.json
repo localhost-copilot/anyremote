@@ -1,0 +1,12 @@
+{
+  "en": [
+    "Ready for AnyRemote for Android: viewers that can't decode 4:4:4 get standard HEVC 4:2:0, while Macs keep full 4:4:4.",
+    "An app you click in the full desktop stays in the desktop instead of popping out as a separate window.",
+    "A window or desktop no longer stays black when macOS screen capture doesn't start: it retries and reports the failure."
+  ],
+  "zh-Hans": [
+    "支持 AnyRemote 安卓版：无法解码 4:4:4 的设备会收到标准 HEVC 4:2:0，Mac 仍然是完整的 4:4:4。",
+    "在完整桌面里点开的 app 会留在桌面里显示，不再弹出成独立窗口。",
+    "macOS 屏幕捕捉启动不了时，窗口或桌面不会再一直黑屏：会自动重试，仍失败就提示原因。"
+  ]
+}

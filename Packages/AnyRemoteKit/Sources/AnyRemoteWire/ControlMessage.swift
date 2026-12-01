@@ -263,10 +263,13 @@ public struct HostWelcome: Codable, Equatable, Sendable {
     /// Its IPv4 addresses on local networks, for a viewer on a routed subnet
     /// that Bonjour doesn't reach. Nil from hosts before 0.32.
     public var localAddresses: [String]?
+    /// True when the host applied the viewer's decoder capabilities.
+    /// Older hosts omit this even if a viewer advertised capabilities.
+    public var videoCapabilitiesHonored: Bool?
 
     public init(hostID: String, hostName: String, datagramPort: UInt16, displays: [DisplaySummary],
                 missingPermissions: [String], version: AppVersionInfo? = nil, tailnetAddresses: [String]? = nil,
-                localAddresses: [String]? = nil) {
+                localAddresses: [String]? = nil, videoCapabilitiesHonored: Bool? = nil) {
         self.hostID = hostID
         self.hostName = hostName
         self.datagramPort = datagramPort
@@ -275,6 +278,7 @@ public struct HostWelcome: Codable, Equatable, Sendable {
         self.version = version
         self.tailnetAddresses = tailnetAddresses
         self.localAddresses = localAddresses
+        self.videoCapabilitiesHonored = videoCapabilitiesHonored
     }
 }
 
@@ -511,13 +515,28 @@ public enum DatagramKind {
     public static let microphone: UInt8 = 4
 }
 
+/// Decoder capabilities advertised by a viewer. Without an advertisement,
+/// the host assumes HEVC RExt 4:4:4 and HEVC with alpha.
+public struct VideoCapabilities: Codable, Equatable, Sendable {
+    public var supportsHEVC444: Bool
+    /// Whether the viewer composites the alpha layer of a child or popup.
+    /// A viewer that doesn't can still decode the Main 4:2:0 base layer.
+    public var supportsHEVCAlpha: Bool
+
+    public init(supportsHEVC444: Bool, supportsHEVCAlpha: Bool) {
+        self.supportsHEVC444 = supportsHEVC444
+        self.supportsHEVCAlpha = supportsHEVCAlpha
+    }
+}
+
 /// Messages on the sealed control channel. Video and sound travel separately as
 /// datagrams.
 public enum ControlMessage: Codable, Equatable, Sendable {
     // Session
     /// `screen`: the viewer's screen in use, which the host's
     /// virtual display for remote windows takes (older viewers: nil).
-    case authenticate(viewerName: String, takeOver: Bool, screen: ViewerScreen? = nil)
+    case authenticate(viewerName: String, takeOver: Bool, screen: ViewerScreen? = nil,
+                      videoCapabilities: VideoCapabilities? = nil)
     case welcome(HostWelcome)
     case rejected(reason: String)
     case ping(id: UInt32, viewerTime: UInt64)

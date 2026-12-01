@@ -64,6 +64,7 @@ public final class RemoteHostClient: @unchecked Sendable {
     public let clock = RemoteClock()
     private let credential: PairingCredential
     private let viewerName: String
+    private let videoCapabilities: VideoCapabilities?
     /// The screen being worked on, told to the host when connecting.
     public var screen: ViewerScreen?
     private let queue = DispatchQueue(label: "anyremote.client", qos: .userInteractive)
@@ -111,10 +112,12 @@ public final class RemoteHostClient: @unchecked Sendable {
     /// Delivered on the main queue.
     public var onEvent: (@MainActor @Sendable (Event) -> Void)?
 
-    public init(route: HostRoute, credential: PairingCredential, viewerName: String) {
+    public init(route: HostRoute, credential: PairingCredential, viewerName: String,
+                videoCapabilities: VideoCapabilities? = nil) {
         self.route = route
         self.credential = credential
         self.viewerName = viewerName
+        self.videoCapabilities = videoCapabilities
     }
 
     public convenience init(endpoint: NWEndpoint, credential: PairingCredential, viewerName: String) {
@@ -141,7 +144,7 @@ public final class RemoteHostClient: @unchecked Sendable {
                 control.onSecured = { [weak self, weak control] info in
                     self?.secured(info)
                     control?.send(.authenticate(viewerName: self?.viewerName ?? "", takeOver: takeOver,
-                                                screen: self?.screen))
+                                                screen: self?.screen, videoCapabilities: self?.videoCapabilities))
                 }
                 control.onMessage = { [weak self] message in self?.handle(message) }
                 control.onClose = { [weak self] error in

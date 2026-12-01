@@ -108,6 +108,40 @@ Capture → decoded, no network (`anyremote-bench --tiles`, 3840×2160):
 Eight strips gave nothing more for full-screen motion. `ANYREMOTE_TILES=1`
 on the host sends whole frames (any 2–8 sets the strip count).
 
+## HEVC Main for viewers without RExt (M6, macOS 27.0.1)
+
+AnyRemote Dev against a release `anyremote-bench --host` on loopback,
+3840×2160 at the display's own resolution with four strips and a scrolling
+940×700 pt synthetic window. `ANYREMOTE_HEVC_MAIN=1` requests Main. The runs
+alternated RExt and Main twice, followed by one run with both viewers
+connected. The numbers are medians of one-second host reports after
+startup. Encode is per strip, from submission to encoder output.
+
+| Desktop viewers | RExt 4:4:4 p50 / p95 | Main 4:2:0 p50 / p95 |
+|---|---|---|
+| One format at a time | 6.26–6.27 / 8.40–8.53 ms | 6.05–6.12 / 7.97–8.09 ms |
+| Both formats | 9.38 / 14.05 ms | 8.43 / 13.02 ms |
+
+Both viewers decoded at least 60 frames/s at the median, with median
+per-second receive loss of zero. The second encode costs about 3 ms per
+strip on the RExt stream at this load. Keeping one capture and encode per
+format preserves text chroma for Mac viewers. Viewers requesting the same
+format share that encode. The mixed result is one loopback run and depends
+on how much of the desktop changes and what else uses the media engine.
+
+An encoder-only probe fed patterned 1880×1400 pixel buffers at 60 fps and
+40 Mbps. Each run measured 180 frames after warmup. Two interleaved runs
+per configuration gave these ranges:
+
+| Window-sized encoders | RExt 4:4:4 p50 / p95 | Main 4:2:0 p50 / p95 |
+|---|---|---|
+| One | 3.69–3.81 / 5.20–5.25 ms | 3.44–3.57 / 4.35–4.46 ms |
+| Both | 4.47–5.31 / 6.18–6.41 ms | 4.07–5.27 / 6.27–6.58 ms |
+
+`ffprobe` identified the probe's keyframes as RExt 8-bit 4:4:4 and Main
+8-bit 4:2:0, both full range. The desktop run used the physical display,
+with dynamic sizing and input injection disabled.
+
 ## Sound (M6, macOS 27, network loopback)
 
 Full desktop, a steady tone, 12 one-second samples per run, median of the

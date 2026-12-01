@@ -86,5 +86,6 @@ struct ByteReader {
 /// RFC 1982-style comparison for wrapping 32-bit sequence numbers.
 @inline(__always)
 func sequence(_ lhs: UInt32, isBefore rhs: UInt32) -> Bool {
-    Int32(bitPattern: lhs &- rhs) < 0
+    let distance = rhs &- lhs
+    return distance > 0 && distance < (1 << 31)
 }

@@ -118,6 +118,15 @@ private func sampleFrame(sequence: UInt32 = 7, keyframe: Bool = true, payloadSiz
         #expect(parts.allSatisfy { $0.count <= 1200 })
     }
 
+    @Test func fragmentHeaderAndPayloadKeepTheirWireBytes() throws {
+        let packets = try VideoFragmenter.fragment(Data([0xaa, 0xbb, 0xcc]), streamID: 0x1234,
+                                                    frameSequence: 0x01020304, maximumDatagramSize: 14)
+        #expect(packets == [
+            Data([1, 1, 0x12, 0x34, 1, 2, 3, 4, 0, 0, 0, 2, 0xaa, 0xbb]),
+            Data([1, 1, 0x12, 0x34, 1, 2, 3, 4, 0, 1, 0, 2, 0xcc]),
+        ])
+    }
+
     @Test func reassemblesOutOfOrderAndIgnoresDuplicates() throws {
         var reassembler = VideoReassembler(streamID: 3)
         let parts = try datagrams(1)
@@ -136,6 +145,7 @@ private func sampleFrame(sequence: UInt32 = 7, keyframe: Bool = true, payloadSiz
         var output = VideoReassembler.Output.empty
         for part in try datagrams(2) { output = try reassembler.accept(part) }
         #expect(output.frames.map(\.sequence) == [2])
+        #expect(output.droppedFrameCount == 1)
         #expect(reassembler.pendingFrameCount == 0)
         // Late fragments of the abandoned frame are ignored.
         #expect(try reassembler.accept(try datagrams(1)[1]) == .empty)
@@ -157,6 +167,95 @@ private func sampleFrame(sequence: UInt32 = 7, keyframe: Bool = true, payloadSiz
         for sequence: UInt32 in 10...13 { dropped += try reassembler.accept(try datagrams(sequence)[0]).droppedFrameCount }
         #expect(reassembler.pendingFrameCount == 2)
         #expect(dropped == 2)
+    }
+
+    @Test func evictsOldestToFitTheByteBudget() throws {
+        let frame = Data(repeating: 1, count: 1600)
+        let old = try VideoFragmenter.fragment(frame, streamID: 3, frameSequence: 10)
+        let newer = try VideoFragmenter.fragment(frame, streamID: 3, frameSequence: 11)
+        let budget = frame.count + 2 * VideoFragmentHeader.size
+        var reassembler = VideoReassembler(streamID: 3, maximumPendingBytes: budget)
+
+        #expect(try reassembler.accept(old[0]) == .empty)
+        #expect(try reassembler.accept(newer[0]).droppedFrameCount == 1)
+        #expect(reassembler.pendingFrameCount == 1)
+        #expect(try reassembler.accept(old[1]) == .empty)
+        let completed = try reassembler.accept(newer[1])
+        #expect(completed.frames.map(\.data) == [frame])
+        #expect(completed.droppedFrameCount == 0)
+    }
+
+    @Test func abandonsAFrameThatCannotFitAndDeliversTheNext() throws {
+        var reassembler = VideoReassembler(streamID: 3, maximumPendingBytes: 1600)
+        let large = try VideoFragmenter.fragment(Data(repeating: 1, count: 1600), streamID: 3, frameSequence: 1)
+        #expect(try reassembler.accept(large[0]) == .empty)
+        // The payload would fit on its own, but retaining both headers would exceed the budget.
+        let dropped = try reassembler.accept(large[1])
+        #expect(dropped.frames.isEmpty)
+        #expect(dropped.droppedFrameCount == 1)
+        #expect(reassembler.pendingFrameCount == 0)
+        #expect(try reassembler.accept(large[0]) == .empty)
+
+        let small = Data(repeating: 2, count: 300)
+        let next = try VideoFragmenter.fragment(small, streamID: 3, frameSequence: 2)
+        let completed = try reassembler.accept(next[0])
+        #expect(completed.frames.map(\.data) == [small])
+        #expect(completed.droppedFrameCount == 0)
+    }
+
+    @Test func rejectsExcessiveFragmentTablesAndDatagramSizes() throws {
+        var reassembler = VideoReassembler(streamID: 3, maximumPendingBytes: 512)
+        var oversizedTable = try datagrams(1, size: 10)[0]
+        oversizedTable[oversizedTable.startIndex + 10] = 0xff
+        oversizedTable[oversizedTable.startIndex + 11] = 0xff
+        #expect(throws: WireError.oversized) { try reassembler.accept(oversizedTable) }
+        let oversizedDatagram = try datagrams(2)[0]
+        #expect(throws: WireError.oversized) { try reassembler.accept(oversizedDatagram) }
+        #expect(reassembler.pendingFrameCount == 0)
+        #expect(try reassembler.accept(datagrams(3, size: 10)[0]).frames.map(\.sequence) == [3])
+    }
+
+    @Test func countsEvictedSequenceOnceAcrossWrapAndIgnoresLateFragments() throws {
+        var reassembler = VideoReassembler(streamID: 3, maximumPendingFrames: 1)
+        _ = try reassembler.accept(datagrams(UInt32.max - 1, size: 10)[0])
+        let older = try datagrams(UInt32.max)
+        let wrapped = try datagrams(0)
+        #expect(try reassembler.accept(older[0]) == .empty)
+        #expect(try reassembler.accept(wrapped[0]).droppedFrameCount == 1)
+        #expect(try reassembler.accept(older[1]) == .empty)
+        #expect(try reassembler.accept(wrapped[1]) == .empty)
+        let completed = try reassembler.accept(wrapped[2])
+        #expect(completed.frames.map(\.sequence) == [0])
+        #expect(completed.droppedFrameCount == 0)
+
+        // Sequence 1 was never observed and still counts at the next delivery.
+        #expect(try reassembler.accept(datagrams(2, size: 10)[0]).droppedFrameCount == 1)
+    }
+
+    @Test func rejectsHalfRangeSerialsAndIncomparablePendingRanges() throws {
+        let halfRange: UInt32 = 1 << 31
+        #expect(!sequence(10, isBefore: 10 + halfRange))
+        #expect(!sequence(10 + halfRange, isBefore: 10))
+
+        var reassembler = VideoReassembler(streamID: 3)
+        let oldest = try datagrams(10)
+        let newer = try datagrams(12)
+        _ = try reassembler.accept(oldest[0])
+        _ = try reassembler.accept(newer[0])
+        let ambiguous = try datagrams(10 + halfRange, size: 10)[0]
+        #expect(try reassembler.accept(ambiguous) == .empty)
+        // This is before 10, but 12 would be exactly a half-range ahead of it.
+        let cannotPrepend = try datagrams(12 &- halfRange, size: 10)[0]
+        #expect(try reassembler.accept(cannotPrepend) == .empty)
+        #expect(reassembler.pendingFrameCount == 2)
+
+        _ = try reassembler.accept(oldest[1])
+        #expect(try reassembler.accept(oldest[2]).frames.map(\.sequence) == [10])
+        #expect(try reassembler.accept(ambiguous) == .empty)
+        _ = try reassembler.accept(newer[1])
+        let completed = try reassembler.accept(newer[2])
+        #expect(completed.frames.map(\.sequence) == [12])
+        #expect(completed.droppedFrameCount == 1)
     }
 
     @Test func rejectsInvalidFragmentIndex() throws {

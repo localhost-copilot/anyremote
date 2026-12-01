@@ -50,12 +50,14 @@ public final class WindowStreamSender: @unchecked Sendable {
         self.init(streamID: streamID, configuration: configuration, maximumDatagramSize: maximumDatagramSize,
                   stats: stats, skipsUnchangedFrames: true, send: send) { encode in
             WindowCaptureSession(window: window, frameRate: configuration.expectedFrameRate,
-                                 alpha: configuration.alpha, backdrop: backdrop, handler: encode)
+                                 chroma: configuration.chroma, alpha: configuration.alpha,
+                                 backdrop: backdrop, handler: encode)
         }
         let encode = encodeFrame!
         makeWindowCapture = { window, frameRate in
             WindowCaptureSession(window: window, frameRate: frameRate,
-                                 alpha: configuration.alpha, backdrop: backdrop, handler: encode)
+                                 chroma: configuration.chroma, alpha: configuration.alpha,
+                                 backdrop: backdrop, handler: encode)
         }
     }
 
@@ -77,7 +79,7 @@ public final class WindowStreamSender: @unchecked Sendable {
         self.init(streamID: streamID, tileStreamIDs: tileStreamIDs, configuration: configuration,
                   maximumDatagramSize: maximumDatagramSize, stats: stats, send: send) { encode in
             DisplayCaptureSession(displayID: displayID, frameRate: configuration.expectedFrameRate,
-                                  excludingProcessID: excludingProcessID,
+                                  chroma: configuration.chroma, excludingProcessID: excludingProcessID,
                                   exceptingWindowIDs: exceptingWindowIDs, handler: encode)
         }
     }

@@ -1,21 +1,20 @@
 import AppKit
 import Darwin
 
-/// Whom an app on this Mac is acting for, which decides where its new
-/// windows go: a window opens on a viewer only when its app acts for that
-/// viewer, and a window that came up on a virtual display though its app
-/// doesn't is moved to this Mac's own screens.
+/// Whom an app is acting for, and whether a viewer interacted with it
+/// through a window mirror or a desktop. Its next windows follow that context.
 enum AppActor: Equatable, Sendable {
-    /// The viewer of this session: it clicked or typed in the app last,
-    /// opened one of its windows, or the app was launched for it.
+    /// The viewer interacted with a window mirror or asked to open a window or app.
     case viewer(UInt32)
+    /// The viewer acted through a desktop. The app's windows stay where they opened.
+    case desktopViewer(UInt32)
     /// This Mac's user, who clicked or typed in it last, or launched it.
     case host
 }
 
 /// Follows whom each app acts for. What an app does next is taken to be for
 /// whoever acted on it last, so no time limit decides it: an app takes the
-/// role of the latest input it received (the viewer's posted input, this
+/// role of the latest input it received (the viewer's window or desktop input, this
 /// Mac's own keyboard and mouse) or, until it gets any, of the app that
 /// launched it, as that app was acting when it did (a document
 /// double-clicked in the viewer's Finder). An app nothing acted on and that
@@ -24,9 +23,9 @@ enum AppActor: Equatable, Sendable {
 ///
 /// What isn't seen: which process asks an app already running to open
 /// something. macOS tells only the app itself (in the Apple event), so a
-/// script opening a document in the app the viewer uses brings that window
-/// to the viewer, and a link the viewer clicks opens on this Mac when this
-/// Mac's user used the browser last.
+/// script opening a document in the app the viewer last used through a
+/// window mirror can bring that window to the viewer. A link the viewer
+/// clicks opens on this Mac when this Mac's user used the browser last.
 ///
 /// Confined to the host service's queue.
 final class AppActors: @unchecked Sendable {

@@ -1,3 +1,4 @@
+import AnyRemoteMedia
 import AnyRemoteWire
 import AppKit
 import CoreGraphics
@@ -14,7 +15,7 @@ enum HostWindows {
     static func shareable(excludingPID ownPID: pid_t?, includeOwnWindowIDs: Set<CGWindowID>)
         async throws -> [(SCWindow, WindowSummary)]
     {
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let content = try await ScreenCapture.shareableContent(excludingDesktopWindows: true)
         return content.windows.compactMap { window in
             guard window.windowLayer == 0,
                   window.frame.width >= 100, window.frame.height >= 60,
@@ -32,12 +33,12 @@ enum HostWindows {
     }
 
     static func scWindow(id: CGWindowID) async throws -> SCWindow? {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await ScreenCapture.shareableContent(excludingDesktopWindows: false)
         return content.windows.first { $0.windowID == id }
     }
 
     static func scWindows(ids: Set<CGWindowID>) async throws -> [CGWindowID: SCWindow] {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await ScreenCapture.shareableContent(excludingDesktopWindows: false)
         return Dictionary(content.windows.filter { ids.contains($0.windowID) }.map { ($0.windowID, $0) },
                           uniquingKeysWith: { first, _ in first })
     }
@@ -82,8 +83,7 @@ enum HostWindows {
                     configuration.showsCursor = false
                     configuration.ignoreShadowsSingleWindow = true
                     let filter = SCContentFilter(desktopIndependentWindow: window)
-                    guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter,
-                                                                                  configuration: configuration)
+                    guard let image = try? await ScreenCapture.screenshot(filter: filter, configuration: configuration)
                     else { return (window.windowID, nil) }
                     return (window.windowID, encode(image, type: .jpeg, quality: 0.75))
                 }

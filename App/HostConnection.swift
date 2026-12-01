@@ -126,7 +126,18 @@ final class HostConnection {
 
     init(target: HostTarget, route: HostRoute, credential: PairingCredential) {
         self.target = target
-        client = RemoteHostClient(route: route, credential: credential, viewerName: ComputerNameProvider.name)
+        let videoCapabilities: VideoCapabilities?
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["ANYREMOTE_HEVC_MAIN"] == "1" {
+            videoCapabilities = VideoCapabilities(supportsHEVC444: false, supportsHEVCAlpha: false)
+        } else {
+            videoCapabilities = nil
+        }
+        #else
+        videoCapabilities = nil
+        #endif
+        client = RemoteHostClient(route: route, credential: credential, viewerName: ComputerNameProvider.name,
+                                  videoCapabilities: videoCapabilities)
         // The host's virtual display for remote windows takes this size, so
         // they can grow as large as this screen and fill it in full screen.
         // The screen being worked on (its key window: where Connect was

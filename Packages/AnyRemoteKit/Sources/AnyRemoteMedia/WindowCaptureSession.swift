@@ -4,7 +4,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import OSLog
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 private let log = Logger(subsystem: "com.localhost-copilot.anyremote", category: "Capture")
 
@@ -34,8 +34,7 @@ public struct CapturedFrame: @unchecked Sendable {
     }
 }
 
-/// Captures exactly one window, unscaled, in full-range 4:4:4 (`444f`) so the
-/// hardware HEVC encoder produces RExt 4:4:4 without a conversion pass.
+/// Captures exactly one window, unscaled, in the encoder's pixel format.
 ///
 /// The output buffer always matches the window's current pixel size. When the
 /// window is resized, frames whose content no longer fills the configured
@@ -56,7 +55,7 @@ public struct CapturedFrame: @unchecked Sendable {
 /// with the windows beneath them, cropped to their frame, with the corners
 /// outside their rounded shape cut out again (`WindowShapeMask`).
 public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    public static let pixelFormat = kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+    public static let pixelFormat = HEVCEncoder.ChromaFormat.yuv444.pixelFormat
 
     public let windowID: CGWindowID
     private let queue = DispatchQueue(label: "anyremote.capture", qos: .userInteractive)
@@ -65,10 +64,12 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
     private var frameRate: Int
     private let pixelFormat: OSType
     private let backdrop: Bool
-    private var stream: SCStream?
-    private var filter: SCContentFilter?
+    private let filter: SCContentFilter
 
     // Queue-confined.
+    private var stream: SCStream?
+    private var startAttempt: ScreenCapture.StartAttempt?
+    private var stopped = false
     private var configuredPixelSize: (width: Int, height: Int) = (0, 0)
     /// The rate the running capture was configured with.
     private var configuredFrameRate = 0
@@ -107,26 +108,29 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
 
     public var onStop: (@Sendable (Error?) -> Void)?
 
-    /// `alpha` captures premultiplied BGRA instead of `444f`; `backdrop`
-    /// (which needs `alpha`) captures the window with what lies beneath it.
-    public init(window: SCWindow, frameRate: Int = 60, alpha: Bool = false, backdrop: Bool = false,
+    /// `alpha` captures premultiplied BGRA instead of YCbCr. The `backdrop`
+    /// option also captures what lies beneath the window and requires alpha.
+    public init(window: SCWindow, frameRate: Int = 60, chroma: HEVCEncoder.ChromaFormat = .yuv444,
+                alpha: Bool = false, backdrop: Bool = false,
                 handler: @escaping @Sendable (CapturedFrame) -> Void) {
         self.windowID = window.windowID
         self.windowFrame = window.frame
         self.frameRate = frameRate
-        self.pixelFormat = alpha ? kCVPixelFormatType_32BGRA : Self.pixelFormat
+        self.pixelFormat = alpha ? kCVPixelFormatType_32BGRA : chroma.pixelFormat
         self.backdrop = alpha && backdrop
         self.handler = handler
-        super.init()
         self.filter = SCContentFilter(desktopIndependentWindow: window)
+        super.init()
     }
 
     public func start() async throws {
-        if backdrop {
-            try await startCrop()
-            return
+        try await ScreenCapture.retryStart("window \(windowID)", reset: { await resetCapture() }) {
+            if backdrop { try await startCrop() }
+            else { try await startWindow() }
         }
-        guard let filter else { return }
+    }
+
+    private func startWindow() async throws {
         let scale = CGFloat(filter.pointPixelScale)
         let size = Self.pixelSize(points: filter.contentRect.size, scale: scale)
         let configuration = queue.sync {
@@ -135,16 +139,44 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
         }
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        queue.sync { configuredPixelSize = size }
-        self.stream = stream
-        try await stream.startCapture()
+        try await beginCapture(stream, size: size)
         log.info("capture started window=\(self.windowID) size=\(size.width)x\(size.height)")
     }
 
     public func stop() async {
+        queue.sync { stopped = true }
+        await resetCapture()
+    }
+
+    private func resetCapture() async {
+        let stream = queue.sync {
+            let stream = self.stream
+            self.stream = nil
+            startAttempt?.fail(CancellationError())
+            startAttempt = nil
+            reconfiguring = false
+            pendingPixelSize = nil
+            checkedPoints = nil
+            boundsSince = nil
+            mask = nil
+            unmaskedFrame = nil
+            unconcealedFrame = nil
+            return stream
+        }
         guard let stream else { return }
-        self.stream = nil
-        try? await stream.stopCapture()
+        await ScreenCapture.stop(stream)
+    }
+
+    private func beginCapture(_ stream: SCStream, size: (width: Int, height: Int)) async throws {
+        try await ScreenCapture.start(stream, on: queue) { attempt in
+            guard !stopped else { throw CancellationError() }
+            configuredPixelSize = size
+            self.stream = stream
+            startAttempt = attempt
+            switching = false
+            // The shape is captured while the stream starts so menus appear promptly.
+            if backdrop { refreshMask(size: size) }
+        }
     }
 
     /// Captures up to `frameRate` frames a second from now on.
@@ -187,6 +219,7 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
 
     /// Queue-confined. Hands a frame on, keeping it while the indicator isn't known yet.
     private func deliver(_ frame: CapturedFrame) {
+        startAttempt?.receivedFrame()
         if firstFrameNanos == 0 { firstFrameNanos = frame.deliveredTimeNanos }
         let early = frame.deliveredTimeNanos &- firstFrameNanos < 3_000_000_000
         unconcealedFrame = concealedRect == nil && early ? frame : nil
@@ -205,20 +238,31 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
     private func switchToCrop() {
         guard !switching, let old = stream else { return }
         switching = true
+        // A grouped frame or a move into another crop provides enough
+        // evidence of capture to hand startup over to the new source.
+        startAttempt?.receivedFrame()
+        startAttempt = nil
+        stream = nil
+        reconfiguring = false
+        pendingPixelSize = nil
         Task {
-            try? await old.stopCapture()
+            await ScreenCapture.stop(old)
             // Leaving full screen, the window is out of the on-screen list
             // until its Space's animation is over (about a second): it is
             // looked for again meanwhile rather than the capture given up.
             var attempt = 0
-            while true {
+            while queue.sync(execute: { !stopped }) {
                 do {
-                    try await startCrop()
+                    try await ScreenCapture.retryStart("cropped window \(windowID)", reset: { await resetCapture() }) {
+                        try await startCrop()
+                    }
                     log.notice("window \(self.windowID) is captured from its display")
                     return
                 } catch let error as SCStreamError where (error.code == .noWindowList || error.code == .noDisplayList) && attempt < 20 {
                     attempt += 1
                     try? await Task.sleep(nanoseconds: 150_000_000)
+                } catch is CancellationError {
+                    return
                 } catch {
                     log.error("cropped capture failed: \(error.localizedDescription, privacy: .public)")
                     onStop?(error)
@@ -231,7 +275,7 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
     /// Captures the window from its display, cropped to its frame: alone, or
     /// in backdrop mode with the windows beneath it.
     private func startCrop() async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await ScreenCapture.shareableContent(excludingDesktopWindows: false)
         guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
             throw SCStreamError(.noWindowList)
         }
@@ -283,16 +327,7 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
         }
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        queue.sync {
-            configuredPixelSize = size
-            self.stream = stream
-            self.filter = filter
-            switching = false
-        }
-        // The shape is captured while the stream starts: a menu should
-        // appear no later than it did when captured alone.
-        if backdrop { queue.async { [self] in refreshMask(size: size) } }
-        try await stream.startCapture()
+        try await beginCapture(stream, size: size)
         if backdrop {
             log.info("capture started window=\(self.windowID) size=\(size.width)x\(size.height) with its backdrop")
         }
@@ -354,16 +389,17 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
     /// menu or sheet together with the window it belongs to, shrunk to its
     /// size, and including only the window still brings that one along.
     private func refreshMask(size: (width: Int, height: Int)) {
-        guard backdrop, shapeWindow != nil, let display = shapeDisplay else { return }
+        guard backdrop, shapeWindow != nil, let display = shapeDisplay, let stream else { return }
         let others = shapeOthers
         let configuration = makeConfiguration(width: size.width, height: size.height)
         configuration.sourceRect = cropRect
         Task {
             do {
-                let image = try await SCScreenshotManager.captureImage(
-                    contentFilter: SCContentFilter(display: display, excludingWindows: others), configuration: configuration)
+                let image = try await ScreenCapture.screenshot(
+                    filter: SCContentFilter(display: display, excludingWindows: others), configuration: configuration)
                 guard let mask = WindowShapeMask(image: image) else { return }
                 queue.async { [self] in
+                    guard stream === self.stream else { return }
                     guard mask.width == configuredPixelSize.width, mask.height == configuredPixelSize.height else {
                         log.debug("shape of window \(self.windowID) is \(mask.width)x\(mask.height), not the crop's size")
                         return
@@ -378,6 +414,9 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
                 }
             } catch {
                 log.error("shape capture of window \(self.windowID) failed: \(error.localizedDescription, privacy: .public)")
+                if error is ScreenCapture.Failure {
+                    queue.async { [self] in captureFailed(stream, error: error) }
+                }
             }
         }
     }
@@ -414,10 +453,15 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
         let size = Self.pixelSize(points: windowFrame.size, scale: crop.scale)
         let configuration = makeConfiguration(width: size.width, height: size.height)
         configuration.sourceRect = cropRect
-        stream.updateConfiguration(configuration) { [weak self] error in
-            guard let self else { return }
+        ScreenCapture.update(stream, configuration: configuration) { [weak self, weak stream] error in
+            guard let self, let stream else { return }
             self.queue.async {
+                guard stream === self.stream else { return }
                 self.reconfiguring = false
+                if let error = error as? ScreenCapture.Failure {
+                    self.captureFailed(stream, error: error)
+                    return
+                }
                 if let error {
                     log.error("crop reconfigure failed: \(error.localizedDescription, privacy: .public)")
                 } else {
@@ -458,10 +502,10 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
         configuration.height = height
         configuration.pixelFormat = pixelFormat
         configuration.colorSpaceName = CGColorSpace.displayP3
-        if pixelFormat == Self.pixelFormat {
-            configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-        } else {
+        if pixelFormat == kCVPixelFormatType_32BGRA {
             configuration.backgroundColor = .clear
+        } else {
+            configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         }
         // 1.5x the cadence: at exactly the refresh period SCK skips frames whose
         // timestamps arrive a little early (measured: ~50 of 60 delivered).
@@ -584,10 +628,15 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
         let frameRate = frameRate
         reconfiguring = true
         let configuration = makeConfiguration(width: size.width, height: size.height)
-        stream.updateConfiguration(configuration) { [weak self] error in
-            guard let self else { return }
+        ScreenCapture.update(stream, configuration: configuration) { [weak self, weak stream] error in
+            guard let self, let stream else { return }
             self.queue.async {
+                guard stream === self.stream else { return }
                 self.reconfiguring = false
+                if let error = error as? ScreenCapture.Failure {
+                    self.captureFailed(stream, error: error)
+                    return
+                }
                 if let error {
                     log.error("capture reconfigure failed: \(error.localizedDescription, privacy: .public)")
                 } else {
@@ -605,8 +654,14 @@ public final class WindowCaptureSession: NSObject, SCStreamOutput, SCStreamDeleg
     // MARK: SCStreamDelegate
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        log.error("capture stopped: \(error.localizedDescription, privacy: .public)")
-        onStop?(error)
+        queue.async { [self] in captureFailed(stream, error: error) }
+    }
+
+    /// Queue-confined. A replaced capture's callbacks must not end its successor.
+    private func captureFailed(_ stream: SCStream, error: Error) {
+        guard stream === self.stream else { return }
+        log.error("capture stopped window=\(self.windowID): \(error.localizedDescription, privacy: .public)")
+        if startAttempt?.fail(error) != true { onStop?(error) }
     }
 }
 

@@ -43,6 +43,7 @@ final class TiledEncoder: @unchecked Sendable {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let textureCache: CVMetalTextureCache
+    private let chroma: HEVCEncoder.ChromaFormat
     // Queue-confined.
     private var strips: [Strip]
     private var width = 0
@@ -67,6 +68,7 @@ final class TiledEncoder: @unchecked Sendable {
         self.device = device
         self.commandQueue = commandQueue
         self.textureCache = cache
+        self.chroma = configuration.chroma
         var perStrip = configuration
         perStrip.averageBitRate = configuration.averageBitRate / streamIDs.count
         strips = streamIDs.map { streamID in
@@ -173,7 +175,8 @@ final class TiledEncoder: @unchecked Sendable {
         let source = frame.pixelBuffer
         let frameWidth = CVPixelBufferGetWidth(source)
         let frameHeight = CVPixelBufferGetHeight(source)
-        guard CVPixelBufferGetPlaneCount(source) == 2,
+        guard CVPixelBufferGetPixelFormatType(source) == chroma.pixelFormat,
+              CVPixelBufferGetPlaneCount(source) == 2,
               frameHeight <= Int(UInt16.max) else { return }
         if frameWidth != width || frameHeight != height {
             width = frameWidth
@@ -212,9 +215,12 @@ final class TiledEncoder: @unchecked Sendable {
                     copied = false
                     break
                 }
+                // Tile origins are even in luma pixels. A 4:2:0 chroma
+                // sample covers two luma rows and columns.
+                let planeY = plane == 1 && chroma == .yuv420 ? strip.y / 2 : strip.y
                 blit.copy(from: from, sourceSlice: 0, sourceLevel: 0,
-                          sourceOrigin: MTLOrigin(x: 0, y: strip.y, z: 0),
-                          sourceSize: MTLSize(width: frameWidth, height: strip.height, depth: 1),
+                          sourceOrigin: MTLOrigin(x: 0, y: planeY, z: 0),
+                          sourceSize: MTLSize(width: to.width, height: to.height, depth: 1),
                           to: to, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin())
             }
             if copied { parts.append((index, buffer)) }
@@ -259,7 +265,7 @@ final class TiledEncoder: @unchecked Sendable {
     private func makeBuffer(height stripHeight: Int) -> CVPixelBuffer? {
         if pool[stripHeight] == nil {
             let attributes: [CFString: Any] = [
-                kCVPixelBufferPixelFormatTypeKey: WindowCaptureSession.pixelFormat,
+                kCVPixelBufferPixelFormatTypeKey: chroma.pixelFormat,
                 kCVPixelBufferWidthKey: width,
                 kCVPixelBufferHeightKey: stripHeight,
                 kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,

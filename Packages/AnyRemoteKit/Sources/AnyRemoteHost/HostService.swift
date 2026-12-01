@@ -11,9 +11,9 @@ private let log = Logger(subsystem: "com.localhost-copilot.anyremote", category:
 /// The host agent: accepts viewers, streams windows, injects their input.
 ///
 /// Up to `maximumViewers` viewers are connected at once, each with its own
-/// session; viewers of the same display share one capture and encode (see
-/// `StreamAudience`). Beyond that a viewer is refused unless it asks to take
-/// over, which ends the longest-connected session.
+/// session. Viewers of the same display and video format share one capture
+/// and encode (see `StreamAudience`). Beyond that a viewer is refused unless
+/// it asks to take over, which ends the longest-connected session.
 public final class HostService: @unchecked Sendable {
     public struct Options: Sendable {
         /// Overrides the configured port (0 = ephemeral).
@@ -130,12 +130,12 @@ public final class HostService: @unchecked Sendable {
 
     var settings: HostSettings { settingsStore.settings }
 
-    /// Starts following whom apps act for, as far as this Mac's own input
-    /// tells. Once a viewer connects; on the queue.
+    /// Starts following whom apps act for from local and desktop viewer input.
+    /// Once a viewer connects; on the queue.
     func followAppActors() {
         let actors = appActors
         let queue = queue
-        LocalInputMonitor.shared.onInput = { pid in queue.async { actors.note(.host, pid: pid) } }
+        LocalInputMonitor.shared.onInput = { actor, pid in queue.async { actors.note(actor, pid: pid) } }
         LocalInputMonitor.shared.start()
     }
 

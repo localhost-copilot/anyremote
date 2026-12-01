@@ -326,6 +326,74 @@ private final class Once: @unchecked Sendable {
         #expect(partial == 0, "\(partial) of \(frames.count) host frames missed strips their mask named")
     }
 
+    @Test func mainProfileStripsKeepSubsampledChromaAtTheirOrigins() async throws {
+        let width = 640, height = 368
+        let layout = TileLayout.strips(pixelHeight: height, count: 4)
+        let colors: [UInt8] = [48, 96, 160, 208]
+        var buffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:],
+                          kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
+        #expect(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                    attributes, &buffer) == kCVReturnSuccess)
+        let source = try #require(buffer)
+        CVPixelBufferLockBaseAddress(source, [])
+        let luma = CVPixelBufferGetBaseAddressOfPlane(source, 0)!
+        memset(luma, 128, CVPixelBufferGetBytesPerRowOfPlane(source, 0) * height)
+        let chroma = CVPixelBufferGetBaseAddressOfPlane(source, 1)!.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(source, 1)
+        for (index, strip) in layout.enumerated() {
+            for y in (strip.y / 2)..<((strip.y + strip.height) / 2) {
+                for x in 0..<(width / 2) {
+                    chroma[y * stride + x * 2] = x < width / 4 ? colors[index] : 128
+                    chroma[y * stride + x * 2 + 1] = 128
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(source, [])
+
+        let (frames, output) = AsyncStream<DecodedFrame>.makeStream()
+        let decoders = (0..<4).map { _ in HEVCDecoder { output.yield($0) } }
+        let encoder = try #require(TiledEncoder(streamIDs: [1, 2, 3, 4],
+                                                configuration: .init(chroma: .yuv420)) { id, encoded in
+            let sps = encoded.frame.parameterSets.first { ($0.first ?? 0) >> 1 == 33 }
+            // The SPS's profile_tier_level follows its first byte after the NAL header.
+            #expect(sps.flatMap { $0.dropFirst(3).first }.map { $0 & 0x1f } == 1)
+            decoders[Int(id) - 1].decode(encoded.frame, receivedTimeNanos: HostClock.nowNanos())
+        })
+        defer { encoder.invalidate() }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(5))
+            output.finish()
+        }
+        defer { timeout.cancel() }
+        let now = HostClock.nowNanos()
+        encoder.encode(CapturedFrame(pixelBuffer: source, captureTimeNanos: now, deliveredTimeNanos: now,
+                                     pointSize: CGSize(width: width, height: height), scale: 1))
+        var decoded: Set<Int> = []
+        for await frame in frames {
+            let tile = try #require(frame.tile)
+            let index = Int(tile.index)
+            try #require(layout.indices.contains(index))
+            let strip = layout[index]
+            #expect(Int(tile.originY) == strip.y)
+            #expect(Int(tile.canvasHeight) == height)
+            #expect(tile.mask == 0b1111)
+            #expect(frame.pixelWidth == width)
+            #expect(frame.pixelHeight == strip.height)
+            let pixels = frame.pixelBuffer
+            try #require(CVPixelBufferGetPixelFormatType(pixels) == HEVCDecoder.outputPixelFormat)
+            CVPixelBufferLockBaseAddress(pixels, .readOnly)
+            let cb = CVPixelBufferGetBaseAddressOfPlane(pixels, 1)!.assumingMemoryBound(to: UInt8.self)
+            let row = cb + (strip.height / 2) * CVPixelBufferGetBytesPerRowOfPlane(pixels, 1)
+            #expect(abs(Int(row[width / 2]) - Int(colors[index])) < 8)
+            #expect(abs(Int(row[width * 3 / 2]) - 128) < 8)
+            CVPixelBufferUnlockBaseAddress(pixels, .readOnly)
+            decoded.insert(index)
+            if decoded.count == 4 { break }
+        }
+        #expect(decoded == [0, 1, 2, 3])
+    }
+
     @Test func aReplacedFrameKeepsItsChanges() {
         func captured(_ rects: [CGRect]?) -> CapturedFrame {
             var buffer: CVPixelBuffer?

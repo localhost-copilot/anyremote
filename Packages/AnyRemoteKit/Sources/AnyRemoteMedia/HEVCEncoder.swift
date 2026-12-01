@@ -31,6 +31,17 @@ private let log = Logger(subsystem: "com.localhost-copilot.anyremote", category:
 /// software encoder (4:2:0, ~20 ms a frame at 1800×1200 on M6) and the
 /// hardware is tried again after `softwareRetryAfter`.
 public final class HEVCEncoder: @unchecked Sendable {
+    public enum ChromaFormat: Sendable {
+        case yuv444, yuv420
+
+        var pixelFormat: OSType {
+            switch self {
+            case .yuv444: kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+            case .yuv420: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            }
+        }
+    }
+
     public struct Configuration: Sendable {
         public var averageBitRate: Int
         /// Capture cadence.
@@ -41,16 +52,20 @@ public final class HEVCEncoder: @unchecked Sendable {
         public var encoderPacingFrameRate: Int
         /// VideoToolbox real-time mode (off: see the type's notes).
         public var realTime: Bool
+        /// Chroma sampling for opaque frames. Alpha streams always take BGRA.
+        public var chroma: ChromaFormat
         /// HEVC with a premultiplied alpha layer from BGRA input (4:2:0).
         /// Used for child windows (menus, popovers) whose corners are clear.
         public var alpha: Bool
 
         public init(averageBitRate: Int = 40_000_000, expectedFrameRate: Int = 60,
-                    encoderPacingFrameRate: Int = 120, realTime: Bool = false, alpha: Bool = false) {
+                    encoderPacingFrameRate: Int = 120, realTime: Bool = false,
+                    chroma: ChromaFormat = .yuv444, alpha: Bool = false) {
             self.averageBitRate = averageBitRate
             self.expectedFrameRate = expectedFrameRate
             self.encoderPacingFrameRate = encoderPacingFrameRate
             self.realTime = realTime
+            self.chroma = chroma
             self.alpha = alpha
         }
     }
@@ -358,6 +373,15 @@ public final class HEVCEncoder: @unchecked Sendable {
         guard status == noErr, let created else {
             log.error("VTCompressionSessionCreate failed: \(status)")
             return nil
+        }
+        if configuration.chroma == .yuv420, !configuration.alpha {
+            let status = VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel,
+                                              value: kVTProfileLevel_HEVC_Main_AutoLevel)
+            guard status == noErr else {
+                log.error("HEVC Main profile unavailable: \(status)")
+                VTCompressionSessionInvalidate(created)
+                return nil
+            }
         }
         let properties: [CFString: Any] = [
             kVTCompressionPropertyKey_RealTime: configuration.realTime,

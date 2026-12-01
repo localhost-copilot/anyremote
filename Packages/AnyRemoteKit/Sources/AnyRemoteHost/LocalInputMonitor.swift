@@ -4,10 +4,8 @@ import OSLog
 
 private let log = Logger(subsystem: "com.localhost-copilot.anyremote", category: "LocalInputMonitor")
 
-/// Tells which app this Mac's own user clicks or types in, as opposed to
-/// the viewers, whose input this process posts. That app acts for this
-/// Mac's user from then on (see `AppActors`): what it opens stays here, and
-/// so do the windows of an app launched from this Mac's Dock or Finder.
+/// Attributes clicks and key presses to the Mac user or to a desktop
+/// viewer. Window streams already know which application receives input.
 ///
 /// The tap only reads the events and lets them through unchanged, on a
 /// thread of its own so a busy queue never holds up this Mac's input.
@@ -17,11 +15,10 @@ final class LocalInputMonitor: @unchecked Sendable {
     private let lock = NSLock()
     private var tap: CFMachPort?
     private var started = false
-    private var receiver: (@Sendable (pid_t) -> Void)?
+    private var receiver: (@Sendable (AppActor, pid_t) -> Void)?
 
-    /// Called on the tap's thread with the app each click or key press of
-    /// this Mac's user goes to.
-    var onInput: (@Sendable (pid_t) -> Void)? {
+    /// Called on the tap's thread with the actor and the app receiving input.
+    var onInput: (@Sendable (AppActor, pid_t) -> Void)? {
         get { lock.withLock { receiver } }
         set { lock.withLock { receiver = newValue } }
     }
@@ -64,12 +61,19 @@ final class LocalInputMonitor: @unchecked Sendable {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
-        // Events this process posts carry its pid; everything else (the
-        // keyboard and mouse here, other apps' synthetic events) counts as
-        // this Mac's user.
-        guard event.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else { return }
-        guard let receiver = onInput, let pid = Self.target(of: event, type: type) else { return }
-        receiver(pid)
+        guard let actor = Self.actor(sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID),
+                                     tag: event.getIntegerValueField(.eventSourceUserData)),
+              let receiver = onInput, let pid = Self.target(of: event, type: type) else { return }
+        receiver(actor, pid)
+    }
+
+    /// Zero is reserved for untagged events posted by this process.
+    static func desktopTag(sessionID: UInt32) -> Int64 { Int64(sessionID) + 1 }
+
+    static func actor(sourcePID: Int64, tag: Int64) -> AppActor? {
+        guard sourcePID == Int64(getpid()) else { return .host }
+        guard tag > 0, let sessionID = UInt32(exactly: tag - 1) else { return nil }
+        return .desktopViewer(sessionID)
     }
 
     /// The app the event goes to: for a click, the owner of the window

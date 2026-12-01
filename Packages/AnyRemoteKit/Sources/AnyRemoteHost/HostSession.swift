@@ -43,30 +43,24 @@ final class HostStream: @unchecked Sendable {
     var fullScreenRequested: UInt64?
     /// Display streams: the display's backing scale.
     var displayScale: CGFloat = 0
-    /// Display streams: the display captured now (a virtual display standing
-    /// in for `windowID` under dynamic resolution).
-    var captureDisplayID: CGDirectDisplayID = 0
-    /// Dynamic resolution: the virtual display that replaced `windowID`.
-    var standIn: VirtualDisplay?
-    var switchingDisplay = false
-    /// Display streams: every session watching, the one that opened it first.
+    /// Display streams: all formats capture the same desktop geometry.
+    let displaySource: DisplaySource?
+    /// Display streams: the sessions watching this encoded format.
     let audience: StreamAudience?
     /// Shared streams: each viewer's own adaptation; the stream runs at the lowest.
     var viewerBitRates: [UInt32: ViewerRateControl] = [:]
-    /// Shared streams: each viewer's dynamic-resolution request (nil: off);
-    /// the first viewer's is applied.
-    var desktopSizes: [UInt32: CGSize?] = [:]
     /// Shared streams: the first viewer drains the statistics, the others read this.
     var lastSummary: PipelineStats.Summary?
     /// Popups: the menu bar item that opened it.
     var statusItemID: String?
 
     init(description: StreamDescription, sender: WindowStreamSender, pid: pid_t, bitRate: Int,
-         audience: StreamAudience? = nil) {
+         displaySource: DisplaySource? = nil, audience: StreamAudience? = nil) {
         self.description = description
         self.sender = sender
         self.pid = pid
         self.bitRate = bitRate
+        self.displaySource = displaySource
         self.audience = audience
     }
 
@@ -74,11 +68,8 @@ final class HostStream: @unchecked Sendable {
     var windowID: CGWindowID { description.windowID }
 }
 
-/// The sessions watching one stream. A display is captured and encoded once
-/// however many viewers watch it (the media engine has room for one 4K
-/// desktop at full rate, not two); each viewer gets the same datagrams sealed
-/// with its own session key. The first viewer leads: its window size sets
-/// the dynamic resolution, and it follows the display's changes for all.
+/// The sessions watching one encoded stream. Each viewer gets the same
+/// datagrams sealed with its own session key.
 final class StreamAudience: @unchecked Sendable {
     private struct Member { weak var session: HostSession? }
     private let lock = NSLock()
@@ -117,6 +108,32 @@ final class StreamAudience: @unchecked Sendable {
     }
 }
 
+/// Queue-confined. The first viewer of the desktop sets its size across all
+/// encoded formats. Only one virtual display can stand in for the original.
+final class DisplaySource {
+    private struct Format { weak var stream: HostStream? }
+
+    let displayID: CGDirectDisplayID
+    var coordinator = DesktopModeCoordinator()
+    var standIn: VirtualDisplay?
+    private var formats: [UInt16: Format] = [:]
+
+    init(displayID: CGDirectDisplayID) { self.displayID = displayID }
+
+    var captureDisplayID: CGDirectDisplayID { standIn?.displayID ?? displayID }
+    var streams: [HostStream] { formats.values.compactMap(\.stream) }
+    func stream(withID id: UInt16) -> HostStream? { formats[id]?.stream }
+
+    func addViewer(_ sessionID: UInt32, to stream: HostStream, frameRate: Int) {
+        formats[stream.streamID] = Format(stream: stream)
+        coordinator.addViewer(sessionID, streamID: stream.streamID, frameRate: frameRate)
+    }
+
+    func removeViewer(_ sessionID: UInt32) {
+        if let streamID = coordinator.removeViewer(sessionID) { formats[streamID] = nil }
+    }
+}
+
 /// Host side of one connected viewer.
 ///
 /// All session state, Accessibility calls and event posting run on `queue`,
@@ -137,6 +154,10 @@ final class HostSession: @unchecked Sendable {
     private weak var service: HostService?
     private(set) var viewerName = ""
     private var authenticated = false
+    private var videoCapabilities: VideoCapabilities?
+    private var chroma: HEVCEncoder.ChromaFormat {
+        videoCapabilities?.supportsHEVC444 == false ? .yuv420 : .yuv444
+    }
 
     private let datagramLock = NSLock()
     private var datagramOpener: DatagramOpener?
@@ -285,12 +306,13 @@ final class HostSession: @unchecked Sendable {
                 service?.attachTransfer(connection, from: self, toSession: sessionID, token: token)
                 return
             }
-            guard case let .authenticate(viewerName, takeOver, screen) = message else {
+            guard case let .authenticate(viewerName, takeOver, screen, videoCapabilities) = message else {
                 connection.close(after: .rejected(reason: "Expected authentication."))
                 return
             }
             self.viewerName = viewerName
             viewerScreen = screen
+            self.videoCapabilities = videoCapabilities
             guard let service, service.admit(self, takeOver: takeOver) else {
                 let holder = self.service?.activeViewerName ?? "another viewer"
                 connection.close(after: .rejected(reason: "This Mac is being controlled by \(holder)."))
@@ -491,6 +513,7 @@ final class HostSession: @unchecked Sendable {
 
     private func sendWelcome() {
         let service = service
+        let honorsVideoCapabilities: Bool? = videoCapabilities == nil ? nil : true
         Task { @MainActor in
             let displays = HostWindows.displays(virtualDisplayIDs: service?.virtualDisplayIDs ?? [])
             let missing = Self.missingPermissions()
@@ -498,7 +521,8 @@ final class HostSession: @unchecked Sendable {
                                       datagramPort: service?.datagramPort(viaTailnet: self.connection.isTailnet) ?? 0,
                                       displays: displays, missingPermissions: missing, version: service?.versionInfo,
                                       tailnetAddresses: service?.tailnetAddresses,
-                                      localAddresses: LocalAddresses.current())
+                                      localAddresses: LocalAddresses.current(),
+                                      videoCapabilitiesHonored: honorsVideoCapabilities)
             self.connection.send(.welcome(welcome))
         }
     }
@@ -742,8 +766,9 @@ final class HostSession: @unchecked Sendable {
     /// Opens several windows in this order, looked up together so they start
     /// in it.
     private func openWindows(_ windowIDs: [CGWindowID]) {
+        var seen = openingWindows
         let ids = windowIDs.filter { id in
-            !openingWindows.contains(id)
+            seen.insert(id).inserted
                 && !streams.values.contains { $0.windowID == id && $0.description.role == .window }
         }
         guard ids.count > 1 else {
@@ -767,44 +792,52 @@ final class HostSession: @unchecked Sendable {
     }
 
     private func openWindow(_ windowID: CGWindowID) {
-        if let existing = streams.values.first(where: { $0.windowID == windowID && $0.description.role == .window }) {
-            connection.send(.streamStarted(existing.description))
-            existing.sender.requestKeyframe()
-            return
-        }
-        guard !openingWindows.contains(windowID) else { return }
-        openingWindows.insert(windowID)
+        guard !streams.values.contains(where: { $0.windowID == windowID && $0.description.role == .window }),
+              openingWindows.insert(windowID).inserted else { return }
         Task { [self] in
-            let window = try? await HostWindows.scWindow(id: windowID)
+            let lookup: Result<SCWindow?, Error>
+            do {
+                lookup = .success(try await HostWindows.scWindow(id: windowID))
+            } catch {
+                lookup = .failure(error)
+            }
             queue.async { [self] in
                 openingWindows.remove(windowID)
                 guard !ended else { return }
-                guard let window, let app = window.owningApplication else {
-                    connection.send(.streamEnded(streamID: 0, reason: "The window is no longer available."))
-                    return
+                switch lookup {
+                case let .success(window):
+                    guard let window, let app = window.owningApplication else {
+                        connection.send(.streamEnded(streamID: 0, reason: "The window is no longer available."))
+                        return
+                    }
+                    let summary = HostWindows.summary(window, app: app)
+                    startStream(window: window, pid: app.processID, role: .window, parent: nil, layer: 0,
+                                title: summary.title, applicationName: summary.applicationName)
+                case let .failure(error):
+                    connection.send(.streamEnded(streamID: 0, reason: "Capture failed: \(error.localizedDescription)"))
                 }
-                let summary = HostWindows.summary(window, app: app)
-                startStream(window: window, pid: app.processID, role: .window, parent: nil, layer: 0,
-                            title: summary.title, applicationName: summary.applicationName)
             }
         }
     }
 
     /// Streams a whole display (full desktop).
     private func openDisplay(_ displayID: CGDirectDisplayID) {
-        if let existing = streams.values.first(where: { $0.windowID == displayID && $0.description.role == .display }) {
-            connection.send(.streamStarted(existing.description))
-            existing.sender.requestKeyframe()
+        guard !streams.values.contains(where: { $0.windowID == displayID && $0.description.role == .display }) else { return }
+        let watchers = service?.sessions(except: self).compactMap { session in
+            session.streams.values.first { $0.windowID == displayID && $0.displaySource != nil }
+                .map { (stream: $0, chroma: session.chroma) }
+        } ?? []
+        // Share the encode with every viewer of its format. On M6, a second
+        // 4K encode raised the RExt strip median from 6.3 to 9.4 ms while
+        // sustaining 60 fps. That cost keeps full chroma for Mac viewers and
+        // applies only while both formats are in use (see performance.md).
+        if let shared = watchers.first(where: { $0.chroma == chroma })?.stream,
+           let audience = shared.audience, let source = shared.displaySource {
+            join(shared, audience: audience, source: source)
             return
         }
-        // Another viewer is watching it already: share its stream.
-        if let shared = service?.sessions(except: self).lazy.compactMap({ session in
-            session.streams.values.first { $0.windowID == displayID && $0.description.role == .display }
-        }).first, let audience = shared.audience {
-            join(shared, audience: audience)
-            return
-        }
-        guard let geometry = Self.displayGeometry(displayID) else {
+        let source = watchers.first?.stream.displaySource ?? DisplaySource(displayID: displayID)
+        guard let geometry = Self.displayGeometry(source.captureDisplayID) else {
             connection.send(.streamEnded(streamID: 0, reason: "The display is no longer available."))
             return
         }
@@ -828,13 +861,13 @@ final class HostSession: @unchecked Sendable {
                                             title: name, applicationName: ComputerName.current,
                                             tileStreamIDs: tileStreamIDs)
         let configuration = HEVCEncoder.Configuration(averageBitRate: initialBitRate(for: .display),
-                                                      expectedFrameRate: frameRate)
+                                                      expectedFrameRate: frameRate, chroma: chroma)
         let audience = StreamAudience()
         audience.add(self)
         // Development: a viewer on this same Mac would see its own desktop
         // window inside itself, endlessly.
         let sender = WindowStreamSender(
-            displayID: displayID, excludingProcessID: Self.isLoopback ? getpid() : nil,
+            displayID: source.captureDisplayID, excludingProcessID: Self.isLoopback ? getpid() : nil,
             exceptingWindowIDs: service?.includedOwnWindowIDs ?? [], streamID: streamID,
             tileStreamIDs: tileStreamIDs, configuration: configuration,
             maximumDatagramSize: videoDatagramSize
@@ -842,41 +875,40 @@ final class HostSession: @unchecked Sendable {
             audience?.send(datagrams)
         }
         let stream = HostStream(description: description, sender: sender, pid: 0, bitRate: configuration.averageBitRate,
-                                audience: audience)
+                                displaySource: source, audience: audience)
         stream.displayScale = geometry.scale
-        stream.captureDisplayID = displayID
+        source.addViewer(sessionID, to: stream, frameRate: frameRate)
         streams[streamID] = stream
         updateAudio()
         let queue = queue
         sender.onStop = { [weak audience] error in
-            queue.async {
-                let reason = error == nil ? "Capture stopped." : "The display is no longer available."
+            queue.async { [weak audience] in
+                let reason = error.map { "Capture failed: \($0.localizedDescription)" } ?? "Capture stopped."
                 for session in audience?.sessions ?? [] { session.endStream(streamID, reason: reason) }
             }
         }
-        log.notice("streaming display \(displayID) \(geometry.frame.debugDescription, privacy: .public) @\(geometry.scale)x")
+        log.notice("streaming display \(displayID) \(geometry.frame.debugDescription, privacy: .public) @\(geometry.scale)x, \(String(describing: configuration.chroma), privacy: .public)")
         connection.send(.streamStarted(description))
         startCursorMonitor()
-        Task {
+        Task { [self, stream] in
+            let error: Error?
             do {
                 try await sender.start()
-            } catch {
-                log.error("display capture start failed: \(error.localizedDescription, privacy: .public)")
-                queue.async { [self] in
-                    endStream(streamID, reason: "Capture failed: \(error.localizedDescription)")
-                }
-            }
+                error = nil
+            } catch let failure { error = failure }
+            queue.async { self.completeDisplayCapture(stream, error: error) }
         }
     }
 
     /// Starts watching a display stream another session opened.
-    private func join(_ stream: HostStream, audience: StreamAudience) {
+    private func join(_ stream: HostStream, audience: StreamAudience, source: DisplaySource) {
         let streamID = stream.streamID
         if let tiles = stream.description.tileStreamIDs {
             for id in tiles where id != streamID { tileOwners[id] = streamID }
         }
         streams[streamID] = stream
         audience.add(self)
+        source.addViewer(sessionID, to: stream, frameRate: frameRate)
         audience.fitDatagrams(stream.sender)
         // This viewer's cap may be below what the others let the stream run at.
         stream.viewerBitRates[sessionID] = ViewerRateControl(bitRate: min(stream.bitRate, bitRateCeiling(for: .display)))
@@ -902,8 +934,8 @@ final class HostSession: @unchecked Sendable {
 
     /// Follows display mode changes (resolution, scale, arrangement).
     private func trackDisplay(_ stream: HostStream) {
-        guard !stream.switchingDisplay else { return }
-        guard let geometry = Self.displayGeometry(stream.captureDisplayID) else {
+        guard let source = stream.displaySource, !source.coordinator.captureIsStarting(stream.streamID) else { return }
+        guard let geometry = Self.displayGeometry(source.captureDisplayID) else {
             checkGone(stream)
             return
         }
@@ -945,65 +977,88 @@ final class HostSession: @unchecked Sendable {
     /// host rearrange for the new size. Everything is undone when the stream
     /// ends, the viewer turns it off, or this app quits.
     private func applyDesktopSize(streamID: UInt16, size requested: CGSize?) {
-        guard let stream = streams[streamID], stream.description.role == .display else { return }
-        // Shared: remembered for when this viewer leads; only the leader's applies.
-        if let audience = stream.audience {
-            stream.desktopSizes.updateValue(requested, forKey: sessionID)
-            guard audience.leader === self else { return }
-        }
-        guard !stream.switchingDisplay else { return }
+        guard let source = streams[streamID]?.displaySource else { return }
+        source.coordinator.requestSize(requested, from: sessionID)
+        applyDesktopSize(of: source)
+    }
+
+    private func applyDesktopSize(of source: DisplaySource) {
+        guard let mode = source.coordinator.desiredMode, let stream = source.stream(withID: mode.streamID) else { return }
         // Viewing this same Mac, the viewer's window is on the display it would
         // resize: only displays made for testing take part.
-        if Self.isLoopback, CGDisplayVendorNumber(stream.windowID) != VirtualDisplay.vendorID { return }
-        guard let requested else {
-            guard let standIn = stream.standIn else { return }
-            stream.standIn = nil
-            switchCapture(stream, to: stream.windowID)
-            restore(display: stream.windowID, from: standIn)
+        if Self.isLoopback, CGDisplayVendorNumber(source.displayID) != VirtualDisplay.vendorID { return }
+        guard let requested = mode.size else {
+            guard let standIn = source.standIn else { return }
+            source.standIn = nil
+            switchCaptures(of: source)
+            restore(display: source.displayID, from: standIn)
             return
         }
         let size = CGSize(
             width: (min(max(requested.width, Self.minimumDesktopSize.width), Self.maximumDesktopSize.width) / 2).rounded() * 2,
             height: (min(max(requested.height, Self.minimumDesktopSize.height), Self.maximumDesktopSize.height) / 2).rounded() * 2)
-        if let standIn = stream.standIn {
-            guard standIn.pointSize != size else { return }
-            if !standIn.resize(to: size) { log.error("dynamic resolution: resize to \(size.debugDescription, privacy: .public) failed") }
+        let refreshRate = Double(mode.frameRate)
+        if let standIn = source.standIn {
+            guard standIn.pointSize != size || standIn.refreshRate != refreshRate else { return }
+            if !standIn.resize(to: size, refreshRate: refreshRate) {
+                log.error("dynamic resolution: mode change to \(size.debugDescription, privacy: .public) at \(refreshRate) Hz failed")
+            }
             return
         }
         // Already that size (and HiDPI): nothing to replace.
         let current = stream.description.frame.size
         if abs(current.width - size.width) < 2, abs(current.height - size.height) < 2, stream.displayScale >= 2 { return }
         // Another viewer's desktop already stands in for this display.
-        guard CGDisplayMirrorsDisplay(stream.windowID) == kCGNullDirectDisplay else { return }
+        guard CGDisplayMirrorsDisplay(source.displayID) == kCGNullDirectDisplay else { return }
         guard let standIn = VirtualDisplay(pointSize: size, maximumPointSize: Self.maximumDesktopSize,
-                                           refreshRate: Double(frameRate), name: "AnyRemote Desktop",
-                                           productID: 0x100 + stream.windowID % 0xFF00) else { return }
-        guard standIn.replace(stream.windowID) else {
-            log.error("dynamic resolution: could not replace display \(stream.windowID)")
+                                           refreshRate: refreshRate, name: "AnyRemote Desktop",
+                                           productID: 0x100 + source.displayID % 0xFF00) else { return }
+        guard standIn.replace(source.displayID) else {
+            log.error("dynamic resolution: could not replace display \(source.displayID)")
             return
         }
-        stream.standIn = standIn
-        switchCapture(stream, to: standIn.displayID)
+        source.standIn = standIn
+        switchCaptures(of: source)
+    }
+
+    private func switchCaptures(of source: DisplaySource) {
+        source.coordinator.beginSwitch()
+        for stream in source.streams { switchCapture(stream, to: source.captureDisplayID) }
     }
 
     private func switchCapture(_ stream: HostStream, to displayID: CGDirectDisplayID) {
-        stream.switchingDisplay = true
-        stream.captureDisplayID = displayID
         let sender = stream.sender
-        Task { [weak stream] in
+        Task { [self, stream] in
+            let error: Error?
             do {
                 try await sender.switchDisplay(to: displayID)
-            } catch {
-                log.error("display switch failed: \(error.localizedDescription, privacy: .public)")
-            }
-            queue.async { [self] in
-                // The viewer that asked may have left; others may still watch.
-                guard let stream, stream.audience?.sessions.isEmpty == false || streams[stream.streamID] === stream
-                else { return }
-                stream.switchingDisplay = false
+                error = nil
+            } catch let failure { error = failure }
+            queue.async {
                 stream.displayScale = 0 // re-read: the stand-in is always 2x
-                trackDisplay(stream)
+                self.completeDisplayCapture(stream, error: error)
             }
+        }
+    }
+
+    private func completeDisplayCapture(_ stream: HostStream, error: Error?) {
+        guard let source = stream.displaySource, let audience = stream.audience else { return }
+        // Stream IDs can be reused after a format leaves while capture is still starting.
+        guard source.stream(withID: stream.streamID) === stream else {
+            Task { await stream.sender.stop() }
+            return
+        }
+        switch source.coordinator.completeCapture(stream.streamID, succeeded: error == nil) {
+        case .ready:
+            trackDisplay(stream)
+            // The leader or its size request may have changed during the switch.
+            applyDesktopSize(of: source)
+        case .closeFormat:
+            let detail = error?.localizedDescription ?? "The display is no longer available."
+            log.error("display capture failed: \(detail, privacy: .public)")
+            for session in audience.sessions { session.endStream(stream.streamID, reason: "Capture failed: \(detail)") }
+        case .inactive:
+            break
         }
     }
 
@@ -1042,8 +1097,11 @@ final class HostSession: @unchecked Sendable {
         let description = StreamDescription(streamID: streamID, windowID: window.windowID, role: role,
                                             parentStreamID: parent, frame: window.frame, layer: layer,
                                             title: title, applicationName: applicationName)
+        // Viewers without alpha support can display the Main base layer of
+        // these same child streams. The alpha layer remains for Mac viewers.
         let configuration = HEVCEncoder.Configuration(averageBitRate: initialBitRate(for: role),
                                                       expectedFrameRate: frameRate,
+                                                      chroma: chroma,
                                                       alpha: role == .child || role == .popup)
         // Menus, popovers and alerts have glass that blurs what's behind
         // them; captured alone, it turns gray.
@@ -1064,9 +1122,12 @@ final class HostSession: @unchecked Sendable {
             service?.appActors.note(.viewer(sessionID), pid: pid)
             updateAudio()
         }
-        sender.onStop = { [weak self] error in
-            self?.queue.async {
-                self?.endStream(streamID, reason: error == nil ? "Capture stopped." : "The window was closed.")
+        sender.onStop = { [weak self, weak stream] error in
+            self?.queue.async { [weak self, weak stream] in
+                guard let self, let stream, streams[streamID] === stream else { return }
+                if role == .child, error != nil { failedChildren[stream.windowID] = HostClock.nowNanos() }
+                let reason = error.map { "Capture failed: \($0.localizedDescription)" } ?? "Capture stopped."
+                endStream(streamID, reason: reason)
             }
         }
         if role == .window { prepareForStreaming(stream) }
@@ -1079,6 +1140,7 @@ final class HostSession: @unchecked Sendable {
             } catch {
                 log.error("capture start failed: \(error.localizedDescription, privacy: .public)")
                 queue.async { [self] in
+                    guard streams[streamID] === stream else { return }
                     if role == .child { failedChildren[window.windowID] = HostClock.nowNanos() }
                     endStream(streamID, reason: "Capture failed: \(error.localizedDescription)")
                 }
@@ -1156,18 +1218,18 @@ final class HostSession: @unchecked Sendable {
         guard let stream = streams.removeValue(forKey: streamID) else { return }
         sentCarets[streamID] = nil
         tileOwners = tileOwners.filter { $0.value != streamID }
-        if let audience = stream.audience {
-            let wasLeader = audience.leader === self
+        let captureIsStarting = stream.displaySource?.coordinator.captureIsStarting(streamID) == true
+        if let audience = stream.audience, let source = stream.displaySource {
+            let wasFormatLeader = audience.leader === self
             audience.remove(self)
             audience.fitDatagrams(stream.sender)
+            source.removeViewer(sessionID)
             stream.viewerBitRates[sessionID] = nil
-            stream.desktopSizes[sessionID] = nil
+            applyDesktopSize(of: source)
             if let leader = audience.leader {
                 // Others still watch: only this viewer stops.
                 applyLowestBitRate(stream)
-                if wasLeader {
-                    leader.applyDesktopSize(streamID: streamID, size: stream.desktopSizes[leader.sessionID] ?? nil)
-                }
+                if wasFormatLeader { stream.sender.setFrameRate(leader.frameRate) }
                 if notify { connection.send(.streamEnded(streamID: streamID, reason: reason)) }
                 streamsMayHaveEnded()
                 return
@@ -1203,12 +1265,15 @@ final class HostSession: @unchecked Sendable {
                 }
             }
         }
-        if let standIn = stream.standIn {
-            stream.standIn = nil
-            restore(display: stream.windowID, from: standIn)
+        if let source = stream.displaySource, source.coordinator.isEmpty, let standIn = source.standIn {
+            source.standIn = nil
+            restore(display: source.displayID, from: standIn)
         }
-        let sender = stream.sender
-        Task { await sender.stop() }
+        // A pending startup or switch stops its own sender when it completes.
+        if !captureIsStarting {
+            let sender = stream.sender
+            Task { await sender.stop() }
+        }
         if notify { connection.send(.streamEnded(streamID: streamID, reason: reason)) }
         streamsMayHaveEnded()
     }
@@ -1348,8 +1413,13 @@ final class HostSession: @unchecked Sendable {
         log.notice("\(self.viewerName, privacy: .public) wants \(rate) fps")
         service?.setRemoteDisplayRefreshRate(rate)
         for stream in streams.values {
-            stream.sender.setFrameRate(rate)
-            stream.standIn?.setRefreshRate(Double(rate))
+            if let source = stream.displaySource {
+                source.coordinator.requestFrameRate(rate, from: sessionID)
+                applyDesktopSize(of: source)
+                if stream.audience?.leader === self { stream.sender.setFrameRate(rate) }
+            } else {
+                stream.sender.setFrameRate(rate)
+            }
         }
     }
 
@@ -1705,11 +1775,10 @@ final class HostSession: @unchecked Sendable {
         service?.appActors.note(.viewer(sessionID), pid: pid)
     }
 
-    /// A new window opens on the viewer when it is the viewer's: its app
-    /// acts for this viewer (see `AppActors`), because the viewer clicked
-    /// or typed in it last, opened one of its windows, or launched it (from
-    /// the app list, or a document double-clicked in its Finder), or the
-    /// viewer just launched the app or closed the window this one replaces.
+    /// A new window can open as a mirror when the session's viewer last
+    /// used its app through a window mirror, explicitly opened or launched
+    /// it, or closed the window this one replaces. An app last used through
+    /// a desktop stays there, even when the same viewer has window mirrors.
     /// What this Mac's user, a script or a background app opens stays on
     /// this Mac and can be opened from the picker. No time limit decides
     /// this: a window an app opens on its own after the viewer's click stays
@@ -1737,6 +1806,11 @@ final class HostSession: @unchecked Sendable {
         guard !newWindowCandidates.isEmpty, now - lastCandidateCheck >= 100_000_000 else { return }
         lastCandidateCheck = now
         let streamed = Set(streams.values.filter { $0.description.role == .window }.map(\.windowID))
+        let routing = WindowArrivalPolicy(
+            sessionID: sessionID,
+            hasWindowStream: !streamed.isEmpty,
+            hasDisplayStream: streams.values.contains { $0.description.role == .display }
+        )
         let virtualDisplays = (service?.virtualDisplayIDs ?? []).map { CGDisplayBounds($0) }
         // A new window is often listed before it has its final size and
         // before Accessibility knows it, so look again for a moment. Until
@@ -1750,12 +1824,12 @@ final class HostSession: @unchecked Sendable {
                 newWindowCandidates[window.id] = nil
                 continue
             }
-            let actor = service?.appActors.actor(of: window.pid)
-            let forViewer = window.pid == pendingLaunch?.pid || window.pid == awaitingSuccessor?.pid
-                || actor == .viewer(sessionID)
-            if !forViewer {
-                // Another viewer's window is that session's to open.
-                if case .viewer = actor { continue }
+            let destination = routing.destination(
+                pid: window.pid, actor: service?.appActors.actor(of: window.pid),
+                launchPID: pendingLaunch?.pid, successorPID: awaitingSuccessor?.pid
+            )
+            if destination == .ignore { continue }
+            if destination == .sendHomeIfVirtual {
                 let center = CGPoint(x: window.frame.midX, y: window.frame.midY)
                 // Development loopback: the viewer's own mirrors may be on them.
                 guard virtualDisplays.contains(where: { $0.contains(center) }),
@@ -1767,7 +1841,7 @@ final class HostSession: @unchecked Sendable {
                   !Self.panelServiceNames.contains(where: { window.ownerName.contains($0) }),
                   standardWindowIDs(pid: window.pid, after: seen)?.contains(window.id) == true else { continue }
             newWindowCandidates[window.id] = nil
-            guard forViewer else {
+            guard destination == .openForViewer else {
                 sendHome(window)
                 continue
             }
@@ -1909,7 +1983,7 @@ final class HostSession: @unchecked Sendable {
         for window in missing { main.children[window.id] = 0 } // reserved while SCK looks it up
         let mainID = main.streamID
         Task { [self] in
-            let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let content = try? await ScreenCapture.shareableContent(excludingDesktopWindows: false)
             queue.async { [self] in
                 guard let parent = streams[mainID] else { return }
                 for window in missing {
@@ -1989,7 +2063,7 @@ final class HostSession: @unchecked Sendable {
         if stream.description.role == .display {
             if stream.offScreenSince != nil, case .mouseDown = event { return }
             let wasPressed = injector.isPressed
-            injector.post(event, windowOrigin: stream.description.frame.origin)
+            injector.post(event, windowOrigin: stream.description.frame.origin, desktopSessionID: sessionID)
             trackPress(event, streamID: streamID, wasPressed: wasPressed)
             scheduleCaretLookup(after: event, streamID: streamID)
             return
@@ -2077,7 +2151,7 @@ final class HostSession: @unchecked Sendable {
         if let popup = opened.first(where: { $0.layer != 0 }) {
             log.notice("menu bar item \(id, privacy: .public) opened popup \(popup.id) layer \(popup.layer)")
             Task { [self] in
-                let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let content = try? await ScreenCapture.shareableContent(excludingDesktopWindows: false)
                 queue.async { [self] in
                     guard let window = content?.windows.first(where: { $0.windowID == popup.id }) else { return }
                     startStream(window: window, pid: pid, role: .popup, parent: nil, layer: popup.layer,

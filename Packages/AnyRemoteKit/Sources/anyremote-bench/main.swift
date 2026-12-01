@@ -4,7 +4,7 @@
 //   anyremote-bench [--app <name> | --synthetic WxH] [--seconds N] [--bitrate Mbps] [--loss 0..1]
 // Through the real host agent and viewer client over 127.0.0.1 (TCP + sealed UDP):
 //   anyremote-bench --network [--app <name> | --synthetic WxH] [--seconds N]
-// Run only a host agent (prints its pairing code):
+// Run only a host agent:
 //   anyremote-bench --host [--port N] [--synthetic WxH]
 // Headless viewer against a running host:
 //   anyremote-bench --connect <host>:<port> --code <pairing code> [--app <name>] [--seconds N]
@@ -181,7 +181,8 @@ func runNetwork(_ options: Options, syntheticWindowID: CGWindowID?) async throws
         endpoint = .hostPort(host: .init(parts.dropLast().joined(separator: ":")), port: .init(rawValue: port)!)
         credential = .legacy(parsed)
     } else {
-        setenv("ANYREMOTE_HOME", NSTemporaryDirectory() + "anyremote-bench", 1)
+        let benchHome = ProcessInfo.processInfo.environment["ANYREMOTE_HOME"] ?? NSTemporaryDirectory() + "anyremote-bench"
+        setenv("ANYREMOTE_HOME", benchHome, 0)
         let store = HostSettingsStore()
         let host = HostService(settings: store, options: .init(port: options.port, advertise: options.hostOnly))
         if let syntheticWindowID { host.allowOwnWindow(syntheticWindowID) }
@@ -191,16 +192,18 @@ func runNetwork(_ options: Options, syntheticWindowID: CGWindowID?) async throws
         credential = store.loopbackCredential
         endpoint = .hostPort(host: "127.0.0.1", port: .init(rawValue: host.port!)!)
         if options.hostOnly {
-            // Codes stay out of the output: the Dev viewer reads the
-            // legacy code from host.json, a pairing code from pairing-code.
+            try FileManager.default.createDirectory(atPath: benchHome, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let pairingFile = benchHome + "/pairing-code"
+            // Codes stay out of the output. The Dev viewer reads the pairing file.
             print("host listening on port \(host.port!)")
             host.onPairingRequest = { prompt in
-                FileManager.default.createFile(atPath: NSTemporaryDirectory() + "anyremote-bench/pairing-code",
+                FileManager.default.createFile(atPath: pairingFile,
                                                contents: Data(prompt.code.utf8), attributes: [.posixPermissions: 0o600])
                 print("pairing request from \(prompt.viewerName); its code is in pairing-code")
             }
             host.onPairingEnded = { _, paired in
-                try? FileManager.default.removeItem(atPath: NSTemporaryDirectory() + "anyremote-bench/pairing-code")
+                try? FileManager.default.removeItem(atPath: pairingFile)
                 print(paired ? "paired" : "pairing ended without pairing")
             }
             let permissions = HostService.permissions

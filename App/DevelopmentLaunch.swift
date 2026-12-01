@@ -13,6 +13,7 @@ import SwiftUI
 ///     --launch <application>                open an app on the host and mirror its first window
 ///     --quit <application>                  quit a running app on the host
 ///     --desktop [--display <index>]         show the host's whole desktop (main display, or the n-th)
+///         [--no-input-test]                 skip the pointer mapping check
 ///         [--test-display WxH]              ...of a virtual display made for the test (so dynamic
 ///                                           resolution leaves this Mac's own screens alone)
 ///         [--desktop-size WxH]              then resize the desktop window to that content size
@@ -195,13 +196,15 @@ enum DevelopmentLaunch {
                     let content = desktop.window?.contentLayoutRect.size ?? .zero
                     print("dev: desktop window content \(Int(content.width))x\(Int(content.height)) "
                           + "drawable \(desktop.surface.frameLayer.drawableSize)")
-                    // Pointer mapping: a move to a display point must land there on the host.
-                    let target = CGPoint(x: 321, y: 234)
-                    desktop.sendInput(.mouseMove(point: target, pressedButtons: 0, modifiers: 0))
-                    try? await Task.sleep(for: .milliseconds(300))
-                    let location = CGEvent(source: nil)?.location ?? .zero
-                    let origin = desktop.stream.frame.origin
-                    print("dev: desktop input moved to \(location) (wanted \(CGPoint(x: origin.x + target.x, y: origin.y + target.y)))")
+                    if !arguments.contains("--no-input-test") {
+                        // A move to a display point must land there on the host.
+                        let target = CGPoint(x: 321, y: 234)
+                        desktop.sendInput(.mouseMove(point: target, pressedButtons: 0, modifiers: 0))
+                        try? await Task.sleep(for: .milliseconds(300))
+                        let location = CGEvent(source: nil)?.location ?? .zero
+                        let origin = desktop.stream.frame.origin
+                        print("dev: desktop input moved to \(location) (wanted \(CGPoint(x: origin.x + target.x, y: origin.y + target.y)))")
+                    }
                     // Resizes the window every frame for that many seconds, like a
                     // drag on its edge, to check that the picture keeps up.
                     if let seconds = value("--resize-stress").flatMap(Double.init), let window = desktop.window {
@@ -996,7 +999,7 @@ enum DevelopmentTailnet {
 
 /// `--pair [--pair-code-file <path>] [--pair-typo]`: pairs with the
 /// `--connect` Mac, typing the code the host wrote to that file
-/// (`anyremote-bench --host` writes `$TMPDIR/anyremote-bench/pairing-code`),
+/// (`anyremote-bench --host` writes `pairing-code` in its settings directory),
 /// first a wrong one with `--pair-typo`. Without a file it waits for the
 /// code to be typed in the pane.
 @MainActor

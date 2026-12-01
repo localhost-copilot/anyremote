@@ -26,7 +26,11 @@ final class InputInjector {
     var isPressed: Bool { pressedButtons != 0 }
 
     /// - Parameter origin: current top-left of the window, global points.
-    func post(_ event: InputEvent, windowOrigin origin: CGPoint) {
+    func post(_ event: InputEvent, windowOrigin origin: CGPoint, desktopSessionID: UInt32? = nil) {
+        // The session tap can identify the actual target after WindowServer
+        // routes a desktop click or key, including into the Dock or Finder.
+        if let desktopSessionID { source?.userData = LocalInputMonitor.desktopTag(sessionID: desktopSessionID) }
+        defer { if desktopSessionID != nil { source?.userData = 0 } }
         let base = frozenOrigin ?? origin
         func global(_ point: CGPoint) -> CGPoint { CGPoint(x: base.x + point.x, y: base.y + point.y) }
 
