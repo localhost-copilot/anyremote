@@ -62,6 +62,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, Remot
         window.contentMinSize = NSSize(width: 320, height: 200)
         super.init(window: window)
         window.delegate = self
+        window.addDesktopControls(for: self)
 
         surface.frame = NSRect(origin: .zero, size: description.frame.size)
         surface.autoresizingMask = [.width, .height]

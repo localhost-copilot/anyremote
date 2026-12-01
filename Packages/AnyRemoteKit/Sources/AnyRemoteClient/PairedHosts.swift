@@ -45,6 +45,12 @@ public struct PairedHost: Codable, Hashable, Sendable, Identifiable {
     public var localAddresses: [String]?
     /// Nil: automatic.
     public var routePreference: RoutePreference?
+    /// How loud that Mac's sound plays here, 0–1; nil: full.
+    public var soundVolume: Double?
+    /// Its sound is muted here (the host then stops sending it); nil: not.
+    public var soundMuted: Bool?
+    /// That Mac may not hear this one's microphone; nil: it may (when on in Settings).
+    public var microphoneMuted: Bool?
 
     public init(id: String, name: String, address: String?, bonjourName: String?, credential: PairingCredential?,
                 lastConnected: Date? = nil, fromPeer: Bool = false, sharesBack: Bool = true,
@@ -66,7 +72,8 @@ public struct PairedHost: Codable, Hashable, Sendable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, address, bonjourName, credential, pairingCode, lastConnected, fromPeer, sharesBack,
-             maximumBitRate, frameRate, tailnetAddress, localAddresses, routePreference
+             maximumBitRate, frameRate, tailnetAddress, localAddresses, routePreference, soundVolume, soundMuted,
+             microphoneMuted
     }
 
     public init(from decoder: Decoder) throws {
@@ -88,6 +95,9 @@ public struct PairedHost: Codable, Hashable, Sendable, Identifiable {
         tailnetAddress = try container.decodeIfPresent(String.self, forKey: .tailnetAddress)
         localAddresses = try container.decodeIfPresent([String].self, forKey: .localAddresses)
         routePreference = try? container.decodeIfPresent(RoutePreference.self, forKey: .routePreference)
+        soundVolume = try? container.decodeIfPresent(Double.self, forKey: .soundVolume)
+        soundMuted = try? container.decodeIfPresent(Bool.self, forKey: .soundMuted)
+        microphoneMuted = try? container.decodeIfPresent(Bool.self, forKey: .microphoneMuted)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -105,6 +115,9 @@ public struct PairedHost: Codable, Hashable, Sendable, Identifiable {
         try container.encodeIfPresent(tailnetAddress, forKey: .tailnetAddress)
         try container.encodeIfPresent(localAddresses, forKey: .localAddresses)
         try container.encodeIfPresent(routePreference, forKey: .routePreference)
+        try container.encodeIfPresent(soundVolume, forKey: .soundVolume)
+        try container.encodeIfPresent(soundMuted, forKey: .soundMuted)
+        try container.encodeIfPresent(microphoneMuted, forKey: .microphoneMuted)
     }
 }
 

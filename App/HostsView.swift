@@ -482,7 +482,7 @@ private struct WindowPicker: View {
     @State private var columns = 3
     /// The grids' width inside their padding, for arrow keys in the All Windows layout.
     @State private var gridWidth: CGFloat = 0
-    @State private var showsVideoQuality = false
+    @State private var showsControls = false
     @FocusState private var gridFocused: Bool
 
     init(connection: HostConnection, model: ViewerModel, target: HostTarget) {
@@ -767,14 +767,12 @@ private struct WindowPicker: View {
             Button { Task { await connection.refresh() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 .help("Refresh the window list")
             FullDesktopButton(connection: connection)
-            if model.pairedHost(for: target) != nil {
-                Button { showsVideoQuality.toggle() } label: {
-                    Label("Video Quality", systemImage: "gauge.with.dots.needle.67percent")
-                }
-                .help("How much video this Mac may send")
-                .popover(isPresented: $showsVideoQuality, arrowEdge: .bottom) {
-                    VideoQualityView(target: target, model: model)
-                }
+            Button { showsControls.toggle() } label: {
+                Label("Controls", systemImage: "slider.horizontal.3")
+            }
+            .help("Controls for this Mac")
+            .popover(isPresented: $showsControls, arrowEdge: .bottom) {
+                MacControlsView(connection: connection)
             }
             Button { model.disconnect(target) } label: { Label("Disconnect", systemImage: "xmark.circle") }
                 .help("Disconnect from this Mac and close all of its windows")

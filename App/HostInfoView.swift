@@ -29,7 +29,7 @@ struct HostInfoSheet: View {
     }
 
     /// The caps offered besides Automatic, in Mbps, from the host's floor
-    /// (`VideoQualityView.range`) to its full-desktop ceiling.
+    /// (`VideoQualitySection.range`) to its full-desktop ceiling.
     private static let bitRateChoices = [10, 20, 40, 80, 120]
 
     private var host: PairedHost? { model.pairedHost(for: target) }

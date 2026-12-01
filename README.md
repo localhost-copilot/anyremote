@@ -313,6 +313,42 @@ AnyRemote itself. *Mute This Mac While Its Sound Plays Elsewhere* (on the
 host) silences the shared apps there meanwhile. Sound is about 35–45 ms
 behind the host on loopback, close enough to the picture for lip sync.
 
+Each Mac's sound has its own volume and mute, kept for that Mac (see
+*Controls* below). The volume is applied here; a muted Mac stops sending
+its sound, so it plays there again.
+
+### Controls
+
+What changes while working with a Mac is kept for that Mac and reached
+without leaving its windows: sound (volume, mute), whether it hears this
+Mac's microphone, video quality and frame rate, and for a full desktop its
+sizing and system shortcuts, plus the statistics switch. The same panel
+opens from the slider button in a full desktop's title bar (next to a
+keyboard for *Send Shortcut* and a speaker for sound alone), the picker's
+toolbar and the menu bar panel, whose row for the selected Mac also has
+its volume and microphone. App windows have no chrome of their own, so
+the Remote menu carries the same controls for the Mac of the window in
+front, with shortcuts that stay on this Mac like every ⌃⌥⌘ one:
+*Controls for This Mac…* (⌃⌥⌘C, the panel from the window's top right),
+*Mute Sound* (⌃⌥⌘M), a volume slider (⌃⌥⌘↑/↓ change it in tenths),
+*Mute Microphone* (⌃⌥⌘⇧M), *Video Quality*, *Frame Rate* and *Send
+Shortcut*; the desktop's own items follow while a desktop is in front.
+Changed by a key or the menu, sound and microphone show a brief capsule
+at the top of the window, as the Mac's own volume keys do.
+
+*Send Shortcut* (in the Remote menu and the controls panel) presses the
+other Mac's system shortcuts, which this Mac's window server keeps for
+itself: switch to the previous app (⌘⇥), Spotlight, Mission Control and
+the other Spaces shortcuts, the three screenshot shortcuts, Force Quit
+Applications and Lock Screen. Each goes out as a keyboard makes it, the
+modifiers pressed one by one around the key (`KeyPress`). A full desktop
+offers them all; app windows only Lock Screen, since they show none of
+the other Mac's screen. With *Send System Shortcuts to Desktop* on, the
+keys themselves reach a full desktop as well. The switches
+in Settings stay the defaults for every Mac (*Play Sound from Other Macs*,
+*Use This Mac's Microphone on Other Macs*); a Mac's own controls can only
+turn them off for it.
+
 ### Microphone
 
 Apps on the host can record from the viewer's microphone (Settings →
@@ -735,7 +771,6 @@ App/                        AppKit + SwiftUI app
   DesktopWindowController   full desktop window: dynamic resolution, scaling, input mapping, stats
   DesktopPreferences        desktop options; system shortcut capture; statistics switch
   StatisticsHUD             statistics panel drawn into the video: latency breakdown, bitrate, loss, graph
-  VideoQualityView          per-Mac video bitrate cap, statistics switch
   MirrorWindowController    mirror window: geometry, input mapping, resize, stats
   ChildWindowController     menus/popovers/sheets as local child windows
   RemoteSurfaceView         Metal surface + mouse/scroll; KeyForwarder
@@ -743,6 +778,9 @@ App/                        AppKit + SwiftUI app
   RemoteMenuBar             host menu bar as native NSMenus
   HostSettingsView          sharing + viewers, permission checklist, paired Macs, display, sound, microphone
   SoundSharing              the viewer's "Play Sound from Other Macs" setting
+  RemoteShortcuts           the other Mac's system shortcuts to send (⌘⇥, Spotlight, Mission Control, Lock Screen…)
+  MacControls               per-Mac quick controls (sound, microphone, video, desktop) and their entry points
+  VideoQualitySection       a Mac's video quality and frame rate
   MicrophoneSharing         the viewer's microphone setting; notice when macOS denies it
   MicrophoneDriverInstaller installs/updates/removes the AnyRemote Microphone (administrator prompt)
   SoftwareUpdate            checks, downloads and installs releases; updates this Mac for a paired Mac
@@ -776,7 +814,7 @@ open AnyRemote.xcodeproj            # or build from the command line:
 xcodebuild -project AnyRemote.xcodeproj -scheme AnyRemote -configuration Debug \
     -derivedDataPath build CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
 
-swift test --package-path Packages/AnyRemoteKit     # 165 tests incl. VT and AAC-ELD round trips and network sessions
+swift test --package-path Packages/AnyRemoteKit     # 169 tests incl. VT and AAC-ELD round trips and network sessions
 swift build -c release --package-path Packages/AnyRemoteKit --product anyremote-bench
 Packages/AnyRemoteKit/.build/release/anyremote-bench --network --synthetic 940x700 --seconds 6
 Packages/AnyRemoteKit/.build/release/anyremote-bench --tiles [--strips 4]   # full frame vs strips
@@ -877,8 +915,8 @@ against this Mac's own host service unless `--connect` is given.
   `--pair-typo`; without a file, type it in the pane. The key is kept in
   `ANYREMOTE_HOME`, so later runs connect without `--pair`.
 - `--synthetic 940x700 [--resize-test] [--display-test]`
-- `--video-quality` — the Video Quality popover's content in a window, for
-  a screenshot
+- `--controls [--desktop]` — a Mac's controls (the panel behind the
+  Controls buttons) in a window, for a screenshot
 - `--frame-rates 144,60,120` — asks for the first frame rate before
   anything opens, then the next every 8 s (with `ANYREMOTE_STATS_STDOUT=1`
   the fps shows what arrives)

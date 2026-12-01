@@ -104,4 +104,15 @@ struct PeerPairingTests {
         let (hosts, _) = PairedHostStore.applying(offer(.generate()), address: nil, ownID: "B", to: [host])
         #expect(hosts[0].maximumBitRate == 30_000_000)
     }
+
+    @Test func soundSettingsAreKept() throws {
+        var host = PairedHost(id: "A", name: "Mac A", address: nil, bonjourName: "Mac A", credential: key)
+        host.soundVolume = 0.4
+        host.soundMuted = true
+        host.microphoneMuted = true
+        let decoded = try JSONDecoder().decode(PairedHost.self, from: JSONEncoder().encode(host))
+        #expect(decoded.soundVolume == 0.4 && decoded.soundMuted == true && decoded.microphoneMuted == true)
+        let (hosts, _) = PairedHostStore.applying(offer(.generate()), address: nil, ownID: "B", to: [decoded])
+        #expect(hosts[0].soundVolume == 0.4 && hosts[0].soundMuted == true)
+    }
 }

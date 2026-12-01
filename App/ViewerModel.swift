@@ -205,6 +205,17 @@ final class ViewerModel {
         (target.savedID ?? target.hostID).flatMap { pairedStore.host(id: $0) }
     }
 
+    /// The target whose saved settings a connection's controls change: its
+    /// own, or, for a Mac reached by address that has been saved under its
+    /// ID since, that ID.
+    func settingsTarget(for connection: HostConnection) -> HostTarget? {
+        if pairedHost(for: connection.target) != nil { return connection.target }
+        guard let id = connection.welcome?.hostID, pairedStore.host(id: id) != nil else { return nil }
+        var target = connection.target
+        target.savedID = id
+        return target
+    }
+
     /// What the picker selects when it opens: a connected Mac, else the most
     /// recently used reachable one.
     var preferredTargetID: String? {
@@ -304,10 +315,20 @@ final class ViewerModel {
             connection.onOpenedMirror = { [weak self] mirror in self?.onOpenedMirror?(mirror) }
             connection.onOpenedDesktop = { [weak self] desktop in self?.onOpenedDesktop?(desktop) }
             connections[target.id] = connection
-            connection.client.setMaximumBitRate(pairedHost(for: target)?.maximumBitRate)
-            connection.client.setFrameRate(pairedHost(for: target)?.frameRate)
+            connection.viewer = self
+            let known = pairedHost(for: target)
+            if let known { apply(known, to: connection) }
+            connection.onPreferencesChange = { [weak self] connection in
+                // Saved under the ID it has once connected (a Mac added by address gets one then).
+                guard let id = connection.welcome?.hostID ?? target.savedID else { return }
+                self?.savePreferences(of: connection, hostID: id)
+            }
             do {
                 try await connection.connect(takeOver: takeOver)
+                // Reached by address: its settings are found by the ID it gave.
+                if known == nil, let id = connection.welcome?.hostID, let host = pairedStore.host(id: id) {
+                    apply(host, to: connection)
+                }
                 if target.kind != .thisMac, let welcome = connection.welcome,
                    welcome.hostID != hostService.settingsStore.settings.hostID {
                     let host = remember(target, hostID: welcome.hostID, hostName: welcome.hostName,
@@ -357,17 +378,20 @@ final class ViewerModel {
         if target.kind == .discovered {
             if case let .service(name, _, _, _) = target.endpoint { serviceName = name } else { serviceName = target.name }
         }
-        let host = PairedHost(id: hostID, name: existing?.name ?? hostName,
-                              // An address set by hand stays when the Mac is reached another way;
-                              // only Bonjour takes its place, as before.
-                              address: address ?? (target.kind == .discovered ? nil : existing?.address),
-                              bonjourName: serviceName ?? existing?.bonjourName,
-                              credential: credential, lastConnected: connected ? Date() : existing?.lastConnected,
-                              fromPeer: existing?.fromPeer ?? false,
-                              sharesBack: sharesBack ?? existing?.sharesBack ?? true,
-                              maximumBitRate: existing?.maximumBitRate, frameRate: existing?.frameRate,
-                              tailnetAddress: tailnetAddress ?? foundOnTailnet ?? existing?.tailnetAddress,
-                              localAddresses: localAddresses ?? existing?.localAddresses)
+        // Everything else stays as it was set for that Mac (its route, video
+        // and sound settings).
+        var host = existing ?? PairedHost(id: hostID, name: hostName, address: nil, bonjourName: nil,
+                                          credential: credential)
+        host.id = hostID
+        // An address set by hand stays when the Mac is reached another way;
+        // only Bonjour takes its place, as before.
+        host.address = address ?? (target.kind == .discovered ? nil : existing?.address)
+        host.bonjourName = serviceName ?? existing?.bonjourName
+        host.credential = credential
+        if connected { host.lastConnected = Date() }
+        if let sharesBack { host.sharesBack = sharesBack }
+        host.tailnetAddress = tailnetAddress ?? foundOnTailnet ?? existing?.tailnetAddress
+        host.localAddresses = localAddresses ?? existing?.localAddresses
         pairedStore.save(host, replacing: previous)
         saved = pairedStore.all
         return host
@@ -449,6 +473,27 @@ final class ViewerModel {
         pairedStore.save(host, replacing: host.id)
         saved = pairedStore.all
         connections[target.id]?.client.setFrameRate(rate)
+    }
+
+    /// What was set for that Mac: video, sound, microphone.
+    private func apply(_ host: PairedHost, to connection: HostConnection) {
+        connection.client.setMaximumBitRate(host.maximumBitRate)
+        connection.client.setFrameRate(host.frameRate)
+        connection.setSound(volume: host.soundVolume ?? 1, muted: host.soundMuted ?? false)
+        connection.setMicrophone(muted: host.microphoneMuted ?? false)
+    }
+
+    /// Remembers that Mac's sound and microphone, as set in its controls.
+    private func savePreferences(of connection: HostConnection, hostID: String) {
+        guard var host = pairedStore.host(id: hostID) else { return }
+        let previous = host
+        host.soundVolume = connection.soundVolume >= 1 ? nil : connection.soundVolume
+        host.soundMuted = connection.soundMuted ? true : nil
+        host.microphoneMuted = connection.microphoneMuted ? true : nil
+        guard host != previous else { return }
+        log.notice("\(host.name, privacy: .public): sound \(connection.soundVolume, privacy: .public)\(connection.soundMuted ? " muted" : "", privacy: .public), microphone \(connection.microphoneMuted ? "muted" : "on", privacy: .public)")
+        pairedStore.save(host, replacing: host.id)
+        saved = pairedStore.all
     }
 
     /// Another Mac paired with this one and offered the way back.

@@ -1,0 +1,12 @@
+{
+  "en": [
+    "Controls for each Mac without leaving its windows: volume and mute, your microphone, video quality and frame rate in one panel (⌃⌥⌘C), kept for that Mac.",
+    "Shortcuts for sound: ⌃⌥⌘M mutes, ⌃⌥⌘↑ and ⌃⌥⌘↓ change the volume, ⌃⌥⌘⇧M mutes your microphone, with an indicator for each change.",
+    "Send the other Mac's system shortcuts (⌘Tab, Spotlight, Mission Control, screenshots, Lock Screen) from the full desktop's title bar or Remote › Send Shortcut."
+  ],
+  "zh-Hans": [
+    "不离开远程窗口就能调整每台 Mac：音量和静音、你的麦克风、视频画质和帧率都在一个面板里（⌃⌥⌘C），并为那台 Mac 保存。",
+    "声音快捷键：⌃⌥⌘M 静音，⌃⌥⌘↑ 和 ⌃⌥⌘↓ 调节音量，⌃⌥⌘⇧M 关闭你的麦克风，每次调整都有提示。",
+    "可以向另一台 Mac 发送它的系统快捷键（⌘Tab、聚焦搜索、调度中心、截屏、锁定屏幕），入口在完整桌面的标题栏和“远程 › 发送快捷键”。"
+  ]
+}

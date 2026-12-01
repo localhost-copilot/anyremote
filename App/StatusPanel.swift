@@ -113,6 +113,11 @@ struct StatusPanelView: View {
             PanelDivider()
             MacList(model: model, target: target)
             PanelDivider()
+            // The selected Mac's sound and microphone, without opening anything.
+            if let connection, connection.state == .connected {
+                PanelQuickControls(connection: connection)
+                PanelDivider()
+            }
             if target != nil { searchField(target: target) }
             Group {
                 if let target {

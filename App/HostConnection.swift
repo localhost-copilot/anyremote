@@ -111,6 +111,15 @@ final class HostConnection {
     @ObservationIgnored private var noticeObservers: [NSObjectProtocol] = []
     /// The Dock badges of the host's apps, for their Dock icons here.
     @ObservationIgnored private(set) var badges: [HostBadge] = []
+    /// How loud this Mac's sound plays here, 0–1, whether it's muted, and
+    /// whether it may hear this Mac's microphone: set from its controls,
+    /// saved for that Mac (`onPreferencesChange`).
+    private(set) var soundVolume = 1.0
+    private(set) var soundMuted = false
+    private(set) var microphoneMuted = false
+    @ObservationIgnored var onPreferencesChange: ((HostConnection) -> Void)?
+    /// For the settings kept with the paired Mac (video quality, frame rate).
+    @ObservationIgnored weak var viewer: ViewerModel?
     @ObservationIgnored private var audioReportTimer: Timer?
     /// Sound statistics of the last second, while the host's sound plays here.
     @ObservationIgnored private(set) var audioReport: AudioStreamReceiver.Report?
@@ -229,11 +238,47 @@ final class HostConnection {
         mirrors.values.first { $0.windowID == windowID }?.close()
     }
 
+    // MARK: Sound
+
+    /// Whether this Mac's sound plays here: sound from other Macs is on
+    /// (Settings) and this one isn't muted. A muted Mac stops sending it,
+    /// so it plays on that Mac again unless muted there.
+    var playsSound: Bool { SoundSharing.isEnabled && !soundMuted }
+
+    func setSound(volume: Double? = nil, muted: Bool? = nil) {
+        let volume = min(max(volume ?? soundVolume, 0), 1)
+        let muted = muted ?? soundMuted
+        guard volume != soundVolume || muted != soundMuted else { return }
+        let mutedChanged = muted != soundMuted
+        soundVolume = volume
+        soundMuted = muted
+        // The volume applies here; only muting is the host's business.
+        client.setAudioVolume(volume)
+        if mutedChanged { client.setAudio(enabled: playsSound) }
+        onPreferencesChange?(self)
+    }
+
+    /// Whether this Mac may hear this one's microphone: on in Settings and
+    /// not muted for this Mac.
+    var sendsMicrophone: Bool { MicrophoneSharing.isEnabled && !microphoneMuted }
+
+    func setMicrophone(muted: Bool) {
+        guard muted != microphoneMuted else { return }
+        microphoneMuted = muted
+        client.setMicrophone(enabled: sendsMicrophone)
+        onPreferencesChange?(self)
+    }
+
+    private func updateSound() {
+        client.setAudioVolume(soundVolume)
+        client.setAudio(enabled: playsSound)
+    }
+
     func connect(takeOver: Bool = false) async throws {
         state = .connecting
         // Sent as soon as the host has let us in.
-        client.setAudio(enabled: SoundSharing.isEnabled)
-        client.setMicrophone(enabled: MicrophoneSharing.isEnabled)
+        updateSound()
+        client.setMicrophone(enabled: sendsMicrophone)
         updateNotices()
         do {
             welcome = try await client.connect(takeOver: takeOver)
@@ -248,12 +293,12 @@ final class HostConnection {
             soundObserver = NotificationCenter.default.addObserver(
                 forName: SoundSharing.changed, object: nil, queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.client.setAudio(enabled: SoundSharing.isEnabled) }
+                MainActor.assumeIsolated { self?.updateSound() }
             }
             microphoneObserver = NotificationCenter.default.addObserver(
                 forName: MicrophoneSharing.changed, object: nil, queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.client.setMicrophone(enabled: MicrophoneSharing.isEnabled) }
+                MainActor.assumeIsolated { guard let self else { return }; self.client.setMicrophone(enabled: self.sendsMicrophone) }
             }
             // Badges only show on the remote apps' Dock icons, so they follow that setting.
             noticeObservers = [RemoteNotifications.changed, .mirrorsChanged].map { name in

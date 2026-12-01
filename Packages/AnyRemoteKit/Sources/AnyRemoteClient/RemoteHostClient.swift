@@ -91,6 +91,7 @@ public final class RemoteHostClient: @unchecked Sendable {
     private var receivers: [UInt16: WindowStreamReceiver] = [:]
     private var opener: DatagramOpener?
     private var audioReceiver: AudioStreamReceiver?
+    private var audioVolume = 1.0
 
     // Queue-confined.
     private var wantsAudio = false
@@ -585,6 +586,16 @@ public final class RemoteHostClient: @unchecked Sendable {
         }
     }
 
+    /// Thread-safe. How loud the host's sound plays here, 0–1 (see
+    /// `AudioStreamReceiver.setVolume`); kept for streams that start later.
+    public func setAudioVolume(_ volume: Double) {
+        receiverLock.lock()
+        audioVolume = volume
+        let receiver = audioReceiver
+        receiverLock.unlock()
+        receiver?.setVolume(volume)
+    }
+
     /// Sound statistics since the last call, while sound plays.
     public func takeAudioReport() -> AudioStreamReceiver.Report? {
         receiverLock.lock()
@@ -613,6 +624,7 @@ public final class RemoteHostClient: @unchecked Sendable {
         receiverLock.lock()
         let previous = audioReceiver
         audioReceiver = receiver
+        receiver?.setVolume(audioVolume)
         receiverLock.unlock()
         previous?.close()
     }

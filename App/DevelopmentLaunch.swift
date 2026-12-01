@@ -381,14 +381,14 @@ enum DevelopmentLaunch {
                     }
                 }
             }
-            if arguments.contains("--video-quality") {
-                // The Video Quality popover's content in a window, for a
-                // screenshot (`screencapture -l <window>`).
+            if arguments.contains("--controls") {
+                // The Mac's controls in a window, for a screenshot
+                // (`screencapture -l <window>`).
                 let window = NSWindow(contentViewController: NSHostingController(
-                    rootView: VideoQualityView(target: target, model: model)))
-                window.title = "Video Quality"
+                    rootView: MacControlsView(connection: connection)))
+                window.title = "Controls"
                 window.makeKeyAndOrderFront(nil)
-                print("dev: video quality window \(window.windowNumber)")
+                print("dev: controls window \(window.windowNumber)")
                 return
             }
             // The first rate before anything opens, then one more every 8 s.

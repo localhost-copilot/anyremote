@@ -188,3 +188,31 @@ final class Locked<Value>: @unchecked Sendable {
     var value: Value { lock.lock(); defer { lock.unlock() }; return stored }
     func mutate(_ change: (inout Value) -> Void) { lock.lock(); change(&stored); lock.unlock() }
 }
+
+/// The viewer's volume for a Mac's sound.
+@Suite struct PlayoutGainTests {
+    /// Reads `frames` of a constant 1.0 signal through `playout`.
+    private func read(_ playout: SharedPlayout, frames: Int) -> [Float] {
+        let input = [Float](repeating: 1, count: frames * 2)
+        input.withUnsafeBufferPointer { playout.write($0) }
+        var left = [Float](repeating: 0, count: frames)
+        var right = [Float](repeating: 0, count: frames)
+        _ = left.withUnsafeMutableBufferPointer { l in
+            right.withUnsafeMutableBufferPointer { r in playout.read(frames: frames, left: l.baseAddress!, right: r.baseAddress!) }
+        }
+        return left
+    }
+
+    @Test func gainRampsOverOneBufferThenHolds() {
+        var configuration = AudioPlayoutBuffer.Configuration()
+        configuration.initialTarget = 0
+        let playout = SharedPlayout(configuration: configuration)
+        #expect(read(playout, frames: 480).allSatisfy { $0 == 1 })
+        playout.setGain(0.25)
+        let ramp = read(playout, frames: 480)
+        // No step: it starts next to full and ends at the new gain.
+        #expect(ramp.first! > 0.99 && abs(ramp.last! - 0.25) < 1e-5)
+        #expect(zip(ramp, ramp.dropFirst()).allSatisfy { $0 >= $1 })
+        #expect(read(playout, frames: 480).allSatisfy { abs($0 - 0.25) < 1e-5 })
+    }
+}

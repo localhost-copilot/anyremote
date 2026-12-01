@@ -218,6 +218,50 @@
 "Mute This Mac While Its Sound Plays Elsewhere" = "声音在别处播放时让这台 Mac 静音";
 "When another Mac controls this one, the apps it listens to go quiet here." = "另一台 Mac 控制这台 Mac 时，它正在收听的 App 在这里不再出声。";
 
+/* Sound controls (full desktop title bar, Remote menu) */
+"Sound from “%@”" = "来自「%@」的声音";
+"Mute" = "静音";
+"Unmute" = "取消静音";
+"Mute Sound" = "静音";
+"Volume" = "音量";
+"Muted, the sound plays on that Mac instead. Kept for that Mac." = "静音后，声音改在那台 Mac 上播放。设置会为那台 Mac 保存。";
+"Sound from other Macs is off." = "已关闭播放其他 Mac 的声音。";
+
+/* Controls for one Mac (full desktop title bar, picker toolbar, menu bar panel, Remote menu) */
+"Controls" = "控制";
+"Controls for this Mac" = "这台 Mac 的控制选项";
+"Share This Mac’s Microphone" = "共享这台 Mac 的麦克风";
+"This Mac’s microphone is off for other Macs." = "已关闭向其他 Mac 提供这台 Mac 的麦克风。";
+"Let “%@” hear your microphone" = "让「%@」听到你的麦克风";
+"Mute your microphone for “%@”" = "对「%@」静音你的麦克风";
+"Mute Microphone" = "麦克风静音";
+"Controls for This Mac…" = "这台 Mac 的控制选项…";
+"Controls for this Mac (⌃⌥⌘C)" = "这台 Mac 的控制选项（⌃⌥⌘C）";
+"Sound (⌃⌥⌘M mutes, ⌃⌥⌘↑ and ⌃⌥⌘↓ change the volume)" = "声音（⌃⌥⌘M 静音，⌃⌥⌘↑ 和 ⌃⌥⌘↓ 调节音量）";
+"Turn Volume Up" = "调高音量";
+"Turn Volume Down" = "调低音量";
+
+/* The other Mac's system shortcuts (Remote › Send Shortcut, Controls) */
+"Send Shortcut" = "发送快捷键";
+"Switch to Previous App" = "切换到上一个 App";
+"Spotlight" = "聚焦搜索";
+"Mission Control" = "调度中心";
+"Application Windows" = "应用程序窗口";
+"Move Left a Space" = "向左移动一个空间";
+"Move Right a Space" = "向右移动一个空间";
+"Screenshot" = "截屏";
+"Screenshot of an Area" = "截取所选区域";
+"Screenshot and Recording Options" = "截屏和录屏选项";
+"Force Quit Applications…" = "强制退出应用程序…";
+"Lock Screen" = "锁定屏幕";
+"Space" = "空格";
+"Sound Muted" = "声音已静音";
+"Microphone Off" = "麦克风已关闭";
+"Microphone On" = "麦克风已打开";
+"Lock “%@”" = "锁定「%@」";
+"Send a shortcut to the other Mac" = "向另一台 Mac 发送快捷键";
+"Quality" = "画质";
+
 /* Settings › Typing */
 "Typing" = "打字";
 "Input Method" = "输入法";

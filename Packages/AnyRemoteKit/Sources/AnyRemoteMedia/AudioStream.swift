@@ -2,6 +2,7 @@ import AnyRemoteWire
 @preconcurrency import AVFAudio
 import Foundation
 import os
+import Synchronization
 
 private let log = Logger(subsystem: "com.localhost-copilot.anyremote", category: "Audio")
 
@@ -113,7 +114,33 @@ final class SharedPlayout: @unchecked Sendable {
     }
 
     func read(frames: Int, left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>) -> Int {
-        lock.withLockUnchecked { $0.read(frames: frames, left: left, right: right) }
+        let count = lock.withLockUnchecked { $0.read(frames: frames, left: left, right: right) }
+        applyGain(frames: frames, left: left, right: right)
+        return count
+    }
+
+    /// The gain played at, set from any thread (bit pattern of a Float).
+    private let gain = Atomic<UInt32>(Float(1).bitPattern)
+    /// Render thread only: the gain the last buffer ended at.
+    private var appliedGain: Float = 1
+
+    func setGain(_ value: Float) {
+        gain.store(max(0, value).bitPattern, ordering: .relaxed)
+    }
+
+    /// A change of gain ramps over one buffer, so moving the volume
+    /// slider doesn't click.
+    private func applyGain(frames: Int, left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>) {
+        let target = Float(bitPattern: gain.load(ordering: .relaxed))
+        let start = appliedGain
+        appliedGain = target
+        guard frames > 0, !(start == 1 && target == 1) else { return }
+        let step = (target - start) / Float(frames)
+        for index in 0..<frames {
+            let factor = start + step * Float(index + 1)
+            left[index] *= factor
+            right[index] *= factor
+        }
     }
 
     func snapshot() -> (buffered: Int, target: Int, underruns: Int, pauses: Int, dropped: Int) {
@@ -256,6 +283,13 @@ public final class AudioStreamReceiver: @unchecked Sendable {
                 log.error("sound output failed: \(error.localizedDescription, privacy: .public)")
             }
         }
+    }
+
+    /// Thread-safe. How loud to play, 0–1 as on a volume slider (a
+    /// perceptual scale: the gain is its square).
+    public func setVolume(_ volume: Double) {
+        let clamped = Float(min(max(volume, 0), 1))
+        playout.setGain(clamped * clamped)
     }
 
     /// Thread-safe. `datagram` is an opened `AudioPacket` datagram.
