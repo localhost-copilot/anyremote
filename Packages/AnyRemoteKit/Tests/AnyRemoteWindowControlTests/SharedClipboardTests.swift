@@ -58,8 +58,9 @@ import Testing
     }
 
     /// Waits for `condition`, which reads pasteboards on the main thread as AppKit does.
-    private func eventually(_ condition: () -> Bool) async -> Bool {
-        for _ in 0..<200 {
+    /// Waits up to `seconds` (polling every 10 ms) for `condition`.
+    private func eventually(seconds: Double = 2, _ condition: () -> Bool) async -> Bool {
+        for _ in 0..<Int(seconds * 100) {
             if condition() { return true }
             try? await Task.sleep(for: .milliseconds(10))
         }
@@ -135,7 +136,8 @@ import Testing
             here.clearContents()
             here.setString(big, forType: .string)
             local.pollNow()
-            #expect(await eventually { there.types?.contains(.string) == true })
+            // 10 MB across: a loaded CI runner took over the usual 2 s.
+            #expect(await eventually(seconds: 15) { there.types?.contains(.string) == true })
             #expect(link.fetches == before)
             #expect(there.string(forType: .string) == big)
             #expect(link.fetches == 1)
