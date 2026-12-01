@@ -269,3 +269,73 @@ private final class Once: @unchecked Sendable {
         #expect(red.r >= 230 && red.g <= 30 && red.b <= 30, "opaque half color \(red)")
     }
 }
+
+/// A desktop's strips: every host frame's strips all arrive, so the viewer
+/// never shows strips of two host frames together (a tear between tiles).
+@Suite(.serialized) struct TiledEncoderTests {
+    private final class Received: @unchecked Sendable {
+        private let lock = NSLock()
+        private var strips: [UInt64: (mask: UInt8, arrived: UInt8)] = [:]
+        func add(_ frame: EncodedVideoFrame) {
+            guard let tile = frame.tile else { return }
+            lock.lock()
+            var entry = strips[frame.captureTimeNanos] ?? (tile.mask, 0)
+            entry.arrived |= UInt8(1) << tile.index
+            strips[frame.captureTimeNanos] = entry
+            lock.unlock()
+        }
+        var snapshot: [UInt64: (mask: UInt8, arrived: UInt8)] { lock.lock(); defer { lock.unlock() }; return strips }
+    }
+
+    private static func frame(width: Int = 1920, height: Int = 1080) throws -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
+        #expect(CVPixelBufferCreate(nil, width, height, WindowCaptureSession.pixelFormat, attributes, &buffer) == kCVReturnSuccess)
+        let frame = try #require(buffer)
+        CVPixelBufferLockBaseAddress(frame, [])
+        for plane in 0..<2 {
+            let base = CVPixelBufferGetBaseAddressOfPlane(frame, plane)!
+            // Noise: every strip takes real encoding time.
+            arc4random_buf(base, CVPixelBufferGetBytesPerRowOfPlane(frame, plane) * CVPixelBufferGetHeightOfPlane(frame, plane))
+        }
+        CVPixelBufferUnlockBaseAddress(frame, [])
+        return frame
+    }
+
+    /// Captures arriving faster than the strips encode: the encoders are busy
+    /// at different moments, and each used to drop its own strip of a frame.
+    @Test func everyFrameSendsAllItsStrips() async throws {
+        let received = Received()
+        let encoder = try #require(TiledEncoder(streamIDs: [1, 2, 3, 4],
+                                                configuration: .init(averageBitRate: 40_000_000)) { _, output in
+            received.add(output.frame)
+        })
+        defer { encoder.invalidate() }
+        let buffers = try (0..<4).map { _ in try Self.frame() }
+        var last: UInt64 = 0
+        for index in 0..<60 {
+            last = HostClock.nowNanos()
+            encoder.encode(CapturedFrame(pixelBuffer: buffers[index % buffers.count], captureTimeNanos: last,
+                                         deliveredTimeNanos: last, pointSize: CGSize(width: 960, height: 540), scale: 2))
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        for _ in 0..<400 where received.snapshot[last]?.arrived != 0b1111 { try await Task.sleep(for: .milliseconds(5)) }
+        let frames = received.snapshot
+        #expect(frames[last]?.arrived == 0b1111, "the newest capture is sent in full")
+        let partial = frames.values.filter { $0.arrived != $0.mask }.count
+        #expect(partial == 0, "\(partial) of \(frames.count) host frames missed strips their mask named")
+    }
+
+    @Test func aReplacedFrameKeepsItsChanges() {
+        func captured(_ rects: [CGRect]?) -> CapturedFrame {
+            var buffer: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 16, 16, WindowCaptureSession.pixelFormat, nil, &buffer)
+            return CapturedFrame(pixelBuffer: buffer!, captureTimeNanos: 1, deliveredTimeNanos: 1,
+                                 pointSize: CGSize(width: 16, height: 16), scale: 1, dirtyRects: rects)
+        }
+        let top = CGRect(x: 0, y: 0, width: 10, height: 2), bottom = CGRect(x: 0, y: 12, width: 10, height: 2)
+        #expect(TiledEncoder.merging(captured([bottom]), into: captured([top])).dirtyRects == [top, bottom])
+        #expect(TiledEncoder.merging(captured([bottom]), into: nil).dirtyRects == [bottom])
+        #expect(TiledEncoder.merging(captured([bottom]), into: captured(nil)).dirtyRects == nil)
+    }
+}

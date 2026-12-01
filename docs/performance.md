@@ -87,8 +87,15 @@ strips that ScreenCaptureKit reports as changed are copied out (a GPU blit)
 and encoded, and the strips of a full-screen change encode, travel and
 decode overlapped. Every strip carries the host frame's display time and the
 set of strips sent with it; the viewer shows a host frame once all of them
-are decoded (or after 10 ms, or when a newer one starts), drawing every
+are decoded (or after 33 ms, or when a newer one starts), drawing every
 strip's latest picture into one drawable, so a frame never shows half old.
+Frames are dropped whole on the host: one host frame's strips are in the
+encoders at a time, and newer captures wait as one frame with their dirty
+rects merged. Each strip's encoder used to drop on its own (latest wins),
+so under full-screen motion a frame's mask named strips that never came and
+the viewer showed it next to an older strip, a visible tear between tiles
+(in a test feeding captures faster than they encode, 30 of the frames).
+The 10 ms wait was also too short for 4K full-screen motion.
 Capture → decoded, no network (`anyremote-bench --tiles`, 3840×2160):
 
 | Host | Workload | Whole frame p50 / p95 | 4 strips p50 / p95 |

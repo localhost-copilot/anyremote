@@ -1,0 +1,8 @@
+{
+  "en": [
+    "The full desktop no longer tears between its strips during motion: a frame's strips are always sent and shown together."
+  ],
+  "zh-Hans": [
+    "完整桌面在画面运动时不会再在分条之间出现撕裂：同一帧的各条总是一起发送、一起显示。"
+  ]
+}

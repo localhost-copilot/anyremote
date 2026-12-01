@@ -16,7 +16,13 @@ private let log = Logger(subsystem: "com.localhost-copilot.anyremote", category:
 /// 21 → 11 ms from capture to decoded, full-screen motion 15 → 14 ms.
 ///
 /// Every strip of a host frame carries the frame's display time and the
-/// mask of strips sent, so the viewer can show them together.
+/// mask of strips sent, so the viewer can show them together. Frames are
+/// dropped whole: one host frame's strips are in the encoders at a time, and
+/// newer captures wait as one frame (their changes merged). Each strip's
+/// encoder dropping on its own (latest wins) sent a mask naming strips that
+/// never came, so the viewer showed the frame next to an older strip: the
+/// tear between tiles under full-screen motion. Apple's tiles go the same way.
+///
 /// Hands the copied strips to the blit's completion handler.
 private struct StripBatch: @unchecked Sendable {
     let textures: [CVMetalTexture]
@@ -43,6 +49,13 @@ final class TiledEncoder: @unchecked Sendable {
     private var height = 0
     private var pool: [Int: CVPixelBufferPool] = [:] // by strip height
     private var lastFrame: CapturedFrame?
+    /// Strips of the host frame being encoded that haven't come out yet.
+    private var outstanding = 0
+    /// The newest capture while a host frame is encoding, with the changes of
+    /// those it replaced.
+    private var waiting: CapturedFrame?
+    /// A strip failed in the batch being encoded: it goes again (after a pause).
+    private var batchFailed = false
 
     /// - Parameter output: the encoded strip and the stream it belongs to; on encoder queues.
     init?(streamIDs: [UInt16], configuration: HEVCEncoder.Configuration,
@@ -64,7 +77,48 @@ final class TiledEncoder: @unchecked Sendable {
     func encode(_ frame: CapturedFrame) {
         queue.async { [self] in
             lastFrame = frame
-            split(frame)
+            if outstanding > 0 {
+                waiting = Self.merging(frame, into: waiting)
+            } else {
+                split(frame)
+            }
+        }
+    }
+
+    /// `frame` with the dirty rects of `earlier`, a frame it replaces unsent.
+    static func merging(_ frame: CapturedFrame, into earlier: CapturedFrame?) -> CapturedFrame {
+        guard let earlier else { return frame }
+        var merged = frame
+        if let old = earlier.dirtyRects, let new = frame.dirtyRects {
+            merged.dirtyRects = old + new
+        } else {
+            merged.dirtyRects = nil // Unknown: every strip.
+        }
+        return merged
+    }
+
+    /// Queue-confined. A strip of the batch being encoded came out (or not).
+    private func stripFinished(index: Int, sent: Bool) {
+        guard outstanding > 0 else { return }
+        if !sent, index < strips.count {
+            strips[index].needsRefresh = true
+            batchFailed = true
+        }
+        outstanding -= 1
+        guard outstanding == 0 else { return }
+        let failed = batchFailed
+        batchFailed = false
+        if let next = waiting {
+            waiting = nil
+            split(next)
+        } else if failed {
+            // Resend the failed strips even if nothing changes; paused so an
+            // encoder that keeps failing doesn't spin.
+            queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+                guard let self, self.outstanding == 0, self.waiting == nil, var frame = self.lastFrame else { return }
+                frame.dirtyRects = []
+                self.split(frame)
+            }
         }
     }
 
@@ -86,10 +140,15 @@ final class TiledEncoder: @unchecked Sendable {
                 strips[index].needsRefresh = true
                 any = true
             }
-            // Only the strips that need it: no dirty rects.
+            // Only the strips that need it: no dirty rects. While a frame is
+            // encoding, they go with the next one.
             if any, var lastFrame {
                 lastFrame.dirtyRects = []
-                split(lastFrame)
+                if outstanding > 0 {
+                    waiting = waiting ?? lastFrame
+                } else {
+                    split(lastFrame)
+                }
             }
         }
     }
@@ -103,6 +162,7 @@ final class TiledEncoder: @unchecked Sendable {
     func invalidate() {
         queue.sync {
             lastFrame = nil
+            waiting = nil
             pool = [:]
         }
         for strip in strips { strip.encoder.invalidate() }
@@ -169,11 +229,17 @@ final class TiledEncoder: @unchecked Sendable {
                                     originY: UInt16(strips[part.index].y), canvasHeight: canvasHeight))
         })
         for part in parts { strips[part.index].needsRefresh = false }
+        outstanding = parts.count
         let scale = frame.scale
+        let finished: @Sendable (_ tile: EncodedVideoFrame.Tile, _ sent: Bool) -> Void = { [weak self] tile, sent in
+            guard let self else { return }
+            self.queue.async { self.stripFinished(index: Int(tile.index), sent: sent) }
+        }
         commandBuffer.addCompletedHandler { buffer in
             withExtendedLifetime(batch.textures) {}
             guard buffer.status == .completed else {
                 log.error("strip copy failed: \(String(describing: buffer.error), privacy: .public)")
+                for (_, _, tile) in batch.strips { finished(tile, false) }
                 return
             }
             for (encoder, pixels, tile) in batch.strips {
@@ -184,7 +250,7 @@ final class TiledEncoder: @unchecked Sendable {
                                       height: CGFloat(CVPixelBufferGetHeight(pixels)) / scale),
                     scale: scale)
                 strip.tile = tile
-                encoder.encode(strip)
+                encoder.encode(strip) { sent in finished(tile, sent) }
             }
         }
         commandBuffer.commit()

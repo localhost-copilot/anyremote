@@ -82,10 +82,11 @@ public final class HEVCEncoder: @unchecked Sendable {
     private var session: VTCompressionSession?
     private var sessionSize: (width: Int, height: Int) = (0, 0)
     private var inFlight = false
-    private var pending: CapturedFrame?
+    private var pending: (frame: CapturedFrame, finished: Finished?)?
     /// The frame inside the encoder, sent again if the session is given up on
     /// and nothing newer waits (a still window would otherwise stay stale).
     private var inFlightFrame: CapturedFrame?
+    private var inFlightFinished: Finished?
     private var nextSequence: UInt32 = 0
     private var averageBitRate: Int
     /// Bumped whenever a session is dropped, so an abandoned session's late
@@ -174,7 +175,10 @@ public final class HEVCEncoder: @unchecked Sendable {
     /// Thread-safe. Waits for the in-flight frame and releases the session.
     public func invalidate() {
         queue.sync {
+            pending?.finished?(false)
             pending = nil
+            inFlightFinished?(false)
+            inFlightFinished = nil
             if let session {
                 VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
                 VTCompressionSessionInvalidate(session)
@@ -196,33 +200,42 @@ public final class HEVCEncoder: @unchecked Sendable {
         queue.sync { testWithheldOutputs = count }
     }
 
+    /// Called once per frame handed to `encode`, on the encoder's queue, when
+    /// the frame leaves the encoder: true once it was sent to `output`, false
+    /// when it was replaced by a newer one, dropped or failed.
+    public typealias Finished = @Sendable (_ sent: Bool) -> Void
+
     /// Thread-safe. Latest wins: while a frame is encoding, newer captures
     /// replace each other instead of queueing. Queueing behind a busy
     /// hardware encoder adds a whole frame interval of latency per frame.
-    public func encode(_ captured: CapturedFrame) {
+    public func encode(_ captured: CapturedFrame, finished: Finished? = nil) {
         queue.async { [self] in
             if inFlight {
-                pending = captured
+                pending?.finished?(false)
+                pending = (captured, finished)
             } else {
-                submit(captured)
+                submit(captured, finished: finished)
             }
         }
     }
 
-    private func completeInFlight() {
+    private func completeInFlight(sent: Bool) {
         dispatchPrecondition(condition: .onQueue(queue))
         inFlight = false
         inFlightFrame = nil
+        let finished = inFlightFinished
+        inFlightFinished = nil
+        finished?(sent)
         if let next = pending {
             pending = nil
-            submit(next)
+            submit(next.frame, finished: next.finished)
         }
     }
 
-    private func submit(_ captured: CapturedFrame) {
+    private func submit(_ captured: CapturedFrame, finished: Finished?) {
         let width = CVPixelBufferGetWidth(captured.pixelBuffer)
         let height = CVPixelBufferGetHeight(captured.pixelBuffer)
-        guard width <= Int(UInt16.max), height <= Int(UInt16.max) else { return }
+        guard width <= Int(UInt16.max), height <= Int(UInt16.max) else { finished?(false); return }
         if let since = softwareSince, HostClock.nowNanos() - since >= Self.softwareRetryAfter, let old = session {
             // Try the hardware again; one more hang sends the stream back.
             log.notice("encoder: trying the hardware encoder again")
@@ -239,12 +252,12 @@ public final class HEVCEncoder: @unchecked Sendable {
                 VTCompressionSessionInvalidate(session)
             }
             session = nil
-            guard let created = makeSession(width: width, height: height) else { return }
+            guard let created = makeSession(width: width, height: height) else { finished?(false); return }
             session = created
             sessionSize = (width, height)
             requestKeyframe()
         }
-        guard let session else { return }
+        guard let session else { finished?(false); return }
 
         let properties: CFDictionary? = takeKeyframeRequest()
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
@@ -254,6 +267,7 @@ public final class HEVCEncoder: @unchecked Sendable {
 
         inFlight = true
         inFlightFrame = captured
+        inFlightFinished = finished
         submissions &+= 1
         let submission = submissions
         let sessionGeneration = generation
@@ -277,22 +291,25 @@ public final class HEVCEncoder: @unchecked Sendable {
             self.queue.async {
                 guard sessionGeneration == self.generation, !withheld else { return }
                 self.consecutiveHangs = 0
-                defer { self.completeInFlight() }
                 guard status == noErr else {
                     log.error("encode failed: \(status)")
                     self.requestKeyframe()
-                    return
+                    return self.completeInFlight(sent: false)
                 }
                 // A nil buffer with noErr is an encoder-side drop; references stay valid.
-                guard let sampleBuffer = box.buffer else { return }
-                self.emit(sampleBuffer, captured: captured, width: width, height: height,
-                          scale: scale, submittedTime: submittedTime, encodedTime: encodedTime)
+                guard let sampleBuffer = box.buffer else { return self.completeInFlight(sent: false) }
+                let sent = self.emit(sampleBuffer, captured: captured, width: width, height: height,
+                                     scale: scale, submittedTime: submittedTime, encodedTime: encodedTime)
+                self.completeInFlight(sent: sent)
             }
         }
         if status != noErr {
             log.error("encode submit failed: \(status)")
             requestKeyframe()
             inFlight = false
+            inFlightFrame = nil
+            inFlightFinished = nil
+            finished?(false)
         }
     }
 
@@ -311,10 +328,14 @@ public final class HEVCEncoder: @unchecked Sendable {
         inFlight = false
         DispatchQueue.global(qos: .utility).async { VTCompressionSessionInvalidate(hung) }
         requestKeyframe()
-        let next = pending ?? inFlightFrame
+        // The hung frame goes again (with its own completion) unless a newer one waits.
+        let hungFinished = inFlightFinished
+        let next = pending ?? inFlightFrame.map { ($0, hungFinished) }
+        if pending != nil { hungFinished?(false) }
         pending = nil
         inFlightFrame = nil
-        if let next { submit(next) }
+        inFlightFinished = nil
+        if let next { submit(next.frame, finished: next.finished) }
     }
 
     private func makeSession(width: Int, height: Int) -> VTCompressionSession? {
@@ -362,8 +383,8 @@ public final class HEVCEncoder: @unchecked Sendable {
     private func emit(
         _ sampleBuffer: CMSampleBuffer, captured: CapturedFrame, width: Int, height: Int,
         scale: UInt8, submittedTime: UInt64, encodedTime: UInt64
-    ) {
-        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+    ) -> Bool {
+        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return false }
         let isKeyframe = Self.isKeyframe(sampleBuffer)
 
         var parameterSets: [Data] = []
@@ -385,7 +406,7 @@ public final class HEVCEncoder: @unchecked Sendable {
         let copyStatus = payload.withUnsafeMutableBytes { raw in
             CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: length, destination: raw.baseAddress!)
         }
-        guard copyStatus == noErr else { return }
+        guard copyStatus == noErr else { return false }
 
         let sequence = nextSequence
         nextSequence &+= 1
@@ -410,6 +431,7 @@ public final class HEVCEncoder: @unchecked Sendable {
             submittedTimeNanos: submittedTime,
             encodedTimeNanos: encodedTime
         ))
+        return true
     }
 
     static func isKeyframe(_ sampleBuffer: CMSampleBuffer) -> Bool {

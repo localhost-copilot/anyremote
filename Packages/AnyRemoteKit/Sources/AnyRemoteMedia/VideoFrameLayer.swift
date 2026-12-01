@@ -237,8 +237,14 @@ public final class VideoFrameLayer: CAMetalLayer, @unchecked Sendable {
     private var strips: [Int: DecodedFrame] = [:]
     private var stripCanvas = (width: 0, height: 0)
     private var gathering: (time: UInt64, mask: UInt8, arrived: UInt8, frames: [DecodedFrame])?
-    /// How long a host frame's strips wait for the rest before showing without them.
-    private static let gatherTimeout: UInt64 = 10_000_000
+    /// How long a host frame's strips wait for the rest before showing without
+    /// them. The host sends one frame's strips before the next frame's, so a
+    /// strip still missing then was lost; the wait only covers the spread of
+    /// the strips' encode, transit and decode (a 10 ms wait cut 4K full-screen
+    /// motion short and showed strips of two frames together).
+    private static let gatherTimeout: UInt64 = 33_000_000
+    /// Host frames shown without all their strips (under `lock`).
+    private var incompleteCount = 0
     private var targetSize: CGSize?
     private var overlay: MTLTexture? // under `lock`
 
@@ -324,6 +330,14 @@ public final class VideoFrameLayer: CAMetalLayer, @unchecked Sendable {
 
     /// Frame pacing state, for statistics.
     public var pacingDescription: String { pacer.description }
+
+    /// Host frames of a tiled stream shown without all their strips (a strip
+    /// lost or late), for statistics. Thread-safe.
+    public var incompleteFrames: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return incompleteCount
+    }
 
     /// Thread-safe. Strips of a tiled stream (from every strip's receiver)
     /// are shown together: those of one host frame wait for each other.
@@ -432,7 +446,10 @@ public final class VideoFrameLayer: CAMetalLayer, @unchecked Sendable {
             gathering = current
         } else if gathering == nil || time > gathering!.time {
             // A newer host frame: the previous one shows with what arrived.
-            if let previous = gathering { ready.append(previous.frames) }
+            if let previous = gathering {
+                ready.append(previous.frames)
+                incompleteCount += 1
+            }
             gathering = (time, tile.mask, bit, [frame])
             startedGathering = true
         } else {
@@ -464,6 +481,7 @@ public final class VideoFrameLayer: CAMetalLayer, @unchecked Sendable {
         var picture: Picture?
         if let current = gathering, current.time == time {
             gathering = nil
+            incompleteCount += 1
             picture = commitLocked(current.frames)
         }
         lock.unlock()

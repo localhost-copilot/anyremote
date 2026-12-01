@@ -508,9 +508,10 @@ AnyRemote Microphone ← feed ← jitter buffer ←── UDP ── AAC-ELD ←
 - **Strips** — a desktop goes out as four horizontal strips, like Apple
   Screen Sharing's tiles: one capture, a GPU blit of the strips
   ScreenCaptureKit reports as changed, one HEVC session and stream ID per
-  strip. Typing costs a quarter of a full-screen encode. The viewer shows a
-  host frame once all its strips are decoded (or after 10 ms), so a frame
-  never shows half old.
+  strip. Typing costs a quarter of a full-screen encode. Frames are dropped
+  whole: one host frame's strips are in the encoders at a time. The viewer
+  shows a host frame once all its strips are decoded (or, after a loss,
+  when the next frame starts or 33 ms pass), so a frame never shows half old.
 - **Sessions** — each viewer has its own session and keys. A display
   stream is shared: one capture and encode, an audience of sessions, each
   sealing the same datagrams with its own key. Stream IDs are unique across
@@ -814,7 +815,7 @@ open AnyRemote.xcodeproj            # or build from the command line:
 xcodebuild -project AnyRemote.xcodeproj -scheme AnyRemote -configuration Debug \
     -derivedDataPath build CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
 
-swift test --package-path Packages/AnyRemoteKit     # 169 tests incl. VT and AAC-ELD round trips and network sessions
+swift test --package-path Packages/AnyRemoteKit     # 171 tests incl. VT and AAC-ELD round trips and network sessions
 swift build -c release --package-path Packages/AnyRemoteKit --product anyremote-bench
 Packages/AnyRemoteKit/.build/release/anyremote-bench --network --synthetic 940x700 --seconds 6
 Packages/AnyRemoteKit/.build/release/anyremote-bench --tiles [--strips 4]   # full frame vs strips
