@@ -1,0 +1,8 @@
+{
+  "en": [
+    "Clipboard sharing no longer freezes the remote windows: a copy from another Mac is fetched before it lands on the clipboard, so pasting it, or a clipboard manager reading it, doesn't wait for the network."
+  ],
+  "zh-Hans": [
+    "共享剪贴板不会再让远程窗口卡住：另一台 Mac 复制的内容会先传过来再放进剪贴板，粘贴它或剪贴板管理器读取它时都不用等网络。"
+  ]
+}
