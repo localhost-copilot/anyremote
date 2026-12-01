@@ -37,13 +37,20 @@ import Testing
         return board
     }
 
+    /// `rightFetchHangs`: the right side's fetches never get an answer, as over a stuck connection.
     @discardableResult
-    private func connect(_ left: SharedClipboard, _ right: SharedClipboard, leftSendsCurrent: Bool = false) -> Link {
+    /// `rightPrefetch`: what the right side fetches of a copy before writing it.
+    private func connect(_ left: SharedClipboard, _ right: SharedClipboard, leftSendsCurrent: Bool = false,
+                         rightPrefetch: SharedClipboard.Prefetch = .internet,
+                         rightFetchHangs: Bool = false) -> Link {
         let link = Link()
-        link.right = right.join(sendingCurrent: false,
+        link.right = right.join(sendingCurrent: false, prefetch: rightPrefetch,
                                 send: { [link] in link.carry($0, to: link.left) },
-                                fetch: { [link] in link.fetch(from: link.left, $0, $1, $2, $3) })
-        link.left = left.join(sendingCurrent: leftSendsCurrent,
+                                fetch: { [link] offerID, item, type, reply in
+                                    if rightFetchHangs { return }
+                                    link.fetch(from: link.left, offerID, item, type, reply)
+                                })
+        link.left = left.join(sendingCurrent: leftSendsCurrent, prefetch: .internet,
                               send: { [link] in link.carry($0, to: link.right) },
                               fetch: { [link] in link.fetch(from: link.right, $0, $1, $2, $3) })
         left.waitUntilIdle()
@@ -78,7 +85,8 @@ import Testing
         #expect(link.fetches == 0)
     }
 
-    /// The offer only names a large type; its bytes go by fetch.
+    /// The offer only names a large type; its bytes go by fetch, before
+    /// the copy is written there, so pasting never waits for the network.
     @Test func imagesAndLongTextAreFetched() async throws {
         let here = pasteboard(), there = pasteboard()
         let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
@@ -90,17 +98,66 @@ import Testing
         item.setData(try image(side: 64), forType: .tiff)
         here.writeObjects([item])
         local.pollNow()
-        // Offered at once, but nothing crosses until something pastes.
         #expect(await eventually { there.types?.contains(.png) == true })
-        #expect(link.fetches == 0)
+        #expect(link.fetches == 2)
         #expect(there.data(forType: .png) != nil)
-        #expect(link.fetches == 1)
         #expect(there.string(forType: .string) == long)
         #expect(link.fetches == 2)
         let offered = try #require(link.offers.first?.items.first)
         #expect(offered.inline.isEmpty)
         #expect(Set(offered.fetched.keys) == [NSPasteboard.PasteboardType.string.rawValue,
                                               NSPasteboard.PasteboardType.png.rawValue])
+        #expect(offered.sizes?[NSPasteboard.PasteboardType.string.rawValue] == long.utf8.count)
+    }
+
+    /// Types over the prefetch limit cross only when something pastes them.
+    @Test func largeTypesWaitForAPaste() async throws {
+        let here = pasteboard(), there = pasteboard()
+        let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
+        let link = connect(local, remote, rightPrefetch: .init(bytes: 0, wait: 1))
+        here.clearContents()
+        here.setData(try image(side: 64), forType: .tiff)
+        local.pollNow()
+        #expect(await eventually { there.types?.contains(.png) == true })
+        #expect(link.fetches == 0)
+        #expect(there.data(forType: .png) != nil)
+        #expect(link.fetches == 1)
+    }
+
+    /// On a local network a copy over the internet's limit is fetched
+    /// first too, so pasting it never asks the main thread.
+    @Test func localNetworksFetchLargeTypesFirst() async throws {
+        let big = String(repeating: "0123456789", count: 1 << 20)
+        for (prefetch, before) in [(SharedClipboard.Prefetch.localNetwork, 1), (.internet, 0)] {
+            let here = pasteboard(), there = pasteboard()
+            let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
+            let link = connect(local, remote, rightPrefetch: prefetch)
+            here.clearContents()
+            here.setString(big, forType: .string)
+            local.pollNow()
+            #expect(await eventually { there.types?.contains(.string) == true })
+            #expect(link.fetches == before)
+            #expect(there.string(forType: .string) == big)
+            #expect(link.fetches == 1)
+        }
+    }
+
+    /// A stuck connection holds neither the copy nor a paste for long:
+    /// the copy is written with promises, and a paste gives up.
+    @Test func stuckFetchesDoNotHoldUpTheMainThread() async throws {
+        let here = pasteboard(), there = pasteboard()
+        let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
+        connect(local, remote, rightFetchHangs: true)
+        here.clearContents()
+        let item = NSPasteboardItem()
+        item.setString("short", forType: .string)
+        item.setData(try image(side: 64), forType: .tiff)
+        here.writeObjects([item])
+        local.pollNow()
+        #expect(await eventually { there.string(forType: .string) == "short" })
+        let started = Date()
+        #expect(there.data(forType: .png) == nil)
+        #expect(Date().timeIntervalSince(started) < SharedClipboard.promiseTimeout + 1)
     }
 
     /// Two Macs connected both ways: each copy crosses once and stops.
@@ -187,7 +244,7 @@ import Testing
     @Test func pasteFailsWhenTheOtherMacIsGone() async throws {
         let here = pasteboard(), there = pasteboard()
         let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
-        let link = connect(local, remote)
+        let link = connect(local, remote, rightPrefetch: .init(bytes: 0, wait: 1))
         here.clearContents()
         here.setData(try image(side: 16), forType: .tiff)
         local.pollNow()

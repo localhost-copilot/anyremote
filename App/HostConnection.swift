@@ -307,6 +307,7 @@ final class HostConnection {
         // What was copied here before connecting can be pasted there right away.
         let peer = SharedClipboard.shared.join(
             sendingCurrent: true,
+            prefetch: isTailnet ? .internet : .localNetwork,
             send: { client.send(.pasteboardOffer($0)) },
             fetch: { client.fetchPasteboard(offerID: $0, item: $1, type: $2, completion: $3) })
         client.setClipboard(.init(receive: { peer.receive($0) },

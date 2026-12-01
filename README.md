@@ -523,11 +523,17 @@ AnyRemote Microphone ← feed ← jitter buffer ←── UDP ── AAC-ELD ←
 - **Clipboard** — one `SharedClipboard` per process, which every
   connection sharing it joins: it polls the pasteboard (on a queue of its
   own, every 0.5 s), reads a copy once and offers it to all of them as
-  `pasteboardOffer`: text up to 64 KB inline, every other type by name and
-  SHA-256. The receiver writes the inline types and promises the rest; when
-  an app pastes one, macOS asks for it on the main thread, which fetches it
-  over the transfer connection (`transfer(.pasteboard)`, 256 KB chunks
-  within a 4 MB credit window, 15 s at most) and checks the digest. What
+  `pasteboardOffer`: text up to 64 KB inline, every other type by name,
+  size and SHA-256. The receiver fetches the types over the transfer
+  connection (`transfer(.pasteboard)`, 256 KB chunks within a 4 MB credit
+  window) before writing the copy, checks their digests and writes them as
+  data: on a local network everything (up to 64 MB per copy, waiting up to
+  10 s), over a tailnet what fits 8 MB, waiting up to 1 s. The rest it
+  promises. macOS asks for a promise on the main thread, whichever thread
+  made it, so the main thread then fetches it but gives up after 2 s (the
+  fetch goes on, so the next paste gets it at once): clipboard managers
+  read every type of every copy, and a promise kept from the network froze
+  every remote window. What
   arrives from one Mac is offered on to the others and served from the
   first. Contents equal to the current ones (inline data and digests) are
   not a new copy, which stops a write coming back through Universal
@@ -770,7 +776,7 @@ open AnyRemote.xcodeproj            # or build from the command line:
 xcodebuild -project AnyRemote.xcodeproj -scheme AnyRemote -configuration Debug \
     -derivedDataPath build CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
 
-swift test --package-path Packages/AnyRemoteKit     # 162 tests incl. VT and AAC-ELD round trips and network sessions
+swift test --package-path Packages/AnyRemoteKit     # 165 tests incl. VT and AAC-ELD round trips and network sessions
 swift build -c release --package-path Packages/AnyRemoteKit --product anyremote-bench
 Packages/AnyRemoteKit/.build/release/anyremote-bench --network --synthetic 940x700 --seconds 6
 Packages/AnyRemoteKit/.build/release/anyremote-bench --tiles [--strips 4]   # full frame vs strips

@@ -425,9 +425,13 @@ final class HostSession: @unchecked Sendable {
         clipboard = nil
         guard enabled else { return }
         let connection = connection
+        // Through the embedded node, or from a tailnet address the Tailscale app routes.
+        let overTailnet = connection.isTailnet
+            || connection.remoteEndpoint?.numericHost.map(TailnetAddress.isTailnet) == true
         // The viewer sends its clipboard when sharing starts; this side waits for a copy.
         clipboard = SharedClipboard.shared.join(
             sendingCurrent: false,
+            prefetch: overTailnet ? .internet : .localNetwork,
             send: { connection.send(.pasteboardOffer($0)) },
             fetch: { [weak self] offerID, item, type, reply in
                 guard let self else { return reply(nil) }

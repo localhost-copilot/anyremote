@@ -18,9 +18,16 @@ private let log = Logger(subsystem: "com.localhost-copilot.anyremote", category:
 /// shared. Contents that password managers mark as concealed or transient
 /// stay local, and so do copied files (dragging them copies them).
 ///
-/// What arrives is written at once, its inline types as data and the rest
-/// as promises: a type crosses the network only when an app here pastes
-/// it, over the transfer connection so it never holds up input. A copy is
+/// What arrives is fetched over the transfer connection, so it never holds
+/// up input, before the copy is written here, and written as data. A type
+/// that doesn't fit the connection's `Prefetch` is written as a promise
+/// instead and crosses the network only when an app here pastes it. macOS
+/// asks for a promise on the main thread, whichever thread made it, while
+/// the pasting app waits; anything reading the clipboard, like a clipboard
+/// manager, asks for every type as soon as it changes, so a promise kept
+/// from the network froze AnyRemote's windows. On a local network nearly
+/// everything is fetched first, so the main thread stays out of it; over
+/// the internet only small types are, to spare the bandwidth. A copy is
 /// still read in full here when it's made: comparing contents is what
 /// stops one coming back (Universal Clipboard syncs AnyRemote's write
 /// between a user's Macs, and a viewer of this Mac shares this pasteboard),
@@ -32,7 +39,8 @@ private let log = Logger(subsystem: "com.localhost-copilot.anyremote", category:
 /// main thread: an app may only promise its data and hand it over when
 /// asked, and Universal Clipboard fetches from another device on demand;
 /// until that arrives a read blocks. macOS asks for our own promises on the
-/// main thread, which then waits for the fetch (see `keepPromise`).
+/// main thread, which then waits for the fetch and this queue, but never
+/// longer than `promiseTimeout` (see `keepPromise`).
 public final class SharedClipboard: @unchecked Sendable {
     /// The clipboard, or for tests on one Mac a pasteboard of this name
     /// (`ANYREMOTE_PASTEBOARD`), so a host and a viewer each have their own.
@@ -61,18 +69,41 @@ public final class SharedClipboard: @unchecked Sendable {
     static let inlineBytes = 64 << 10
     /// A type larger than this is not shared; the item's other types still are.
     static let maximumBytes = PasteboardOffer.maximumTypeBytes
-    /// How long an app pasting here waits for a type from the other Mac.
-    static let promiseTimeout: TimeInterval = 15
+    /// How long AnyRemote's main thread, and the app pasting here, wait for
+    /// a promised type. A paste that takes longer fails, but the fetch goes
+    /// on, so pasting again gets it at once.
+    static let promiseTimeout: TimeInterval = 2
+
+    /// What of a copy from one connection is fetched before it's written here.
+    public struct Prefetch: Sendable {
+        /// Types of one copy fetched first, at most; larger ones stay promises.
+        public var bytes: Int
+        /// How long a copy waits for those fetches before it's written
+        /// anyway, with promises for what hasn't arrived.
+        public var wait: TimeInterval
+
+        public init(bytes: Int, wait: TimeInterval) {
+            self.bytes = bytes
+            self.wait = wait
+        }
+
+        /// A local network: everything (64 MB takes about 5 s at 100 Mbps).
+        public static let localNetwork = Prefetch(bytes: PasteboardOffer.maximumTypeBytes, wait: 10)
+        /// The internet (a tailnet): text, rich text and small images.
+        public static let internet = Prefetch(bytes: 8 << 20, wait: 1)
+    }
 
     /// A connection sharing the clipboard. Thread-safe.
     public final class Peer: @unchecked Sendable {
         fileprivate weak var clipboard: SharedClipboard?
         fileprivate let send: @Sendable (PasteboardOffer) -> Void
         fileprivate let fetch: Fetcher
+        fileprivate let prefetch: Prefetch
 
-        fileprivate init(clipboard: SharedClipboard, send: @escaping @Sendable (PasteboardOffer) -> Void,
-                         fetch: @escaping Fetcher) {
+        fileprivate init(clipboard: SharedClipboard, prefetch: Prefetch,
+                         send: @escaping @Sendable (PasteboardOffer) -> Void, fetch: @escaping Fetcher) {
             self.clipboard = clipboard
+            self.prefetch = prefetch
             self.send = send
             self.fetch = fetch
         }
@@ -126,11 +157,12 @@ public final class SharedClipboard: @unchecked Sendable {
     }
 
     /// Starts sharing with one more connection. `sendingCurrent` also
-    /// offers it what's on the clipboard now. `send` and `fetch` are called
-    /// on the clipboard's queue.
-    public func join(sendingCurrent: Bool, send: @escaping @Sendable (PasteboardOffer) -> Void,
+    /// offers it what's on the clipboard now; `prefetch` suits the
+    /// connection's network. `send` and `fetch` are called on the
+    /// clipboard's queue.
+    public func join(sendingCurrent: Bool, prefetch: Prefetch, send: @escaping @Sendable (PasteboardOffer) -> Void,
                      fetch: @escaping Fetcher) -> Peer {
-        let peer = Peer(clipboard: self, send: send, fetch: fetch)
+        let peer = Peer(clipboard: self, prefetch: prefetch, send: send, fetch: fetch)
         queue.async { [self] in
             if peers.isEmpty { start() }
             peers.append(peer)
@@ -190,7 +222,7 @@ public final class SharedClipboard: @unchecked Sendable {
             current = nil
             return
         }
-        if let current, current.signature == items.map(\.offered) {
+        if let current, current.holds(items.map(\.offered)) {
             // The same contents again: what was written here coming back. Keep
             // what was read, so a peer's fetch needn't go to the other Mac.
             for (index, item) in items.enumerated() { current.items[index].cache.merge(item.cache) { old, _ in old } }
@@ -221,6 +253,7 @@ public final class SharedClipboard: @unchecked Sendable {
             var entry = Content.Item()
             func fetched(_ type: String, _ data: Data) {
                 entry.offered.fetched[type] = Data(SHA256.hash(data: data))
+                entry.offered.sizes = (entry.offered.sizes ?? [:]).merging([type: data.count]) { _, new in new }
                 entry.cache[type] = data
             }
             // One image type is enough (the system adds PNG and JPEG to TIFF by itself).
@@ -256,28 +289,65 @@ public final class SharedClipboard: @unchecked Sendable {
             // Our own copy came back, or this one arrived another way first.
             if offer.origin == origin { return }
             if let current, current.origin == offer.origin, current.copy >= offer.copy { return }
-            if let current, current.signature == offer.items { return }
+            if let current, current.holds(offer.items) { return }
             let content = Content(offerID: makeOfferID(), origin: offer.origin, copy: offer.copy,
                                   items: offer.items.map { Content.Item(offered: $0) },
                                   source: peer, sourceOfferID: offer.offerID)
             current = content
             broadcast(content, except: peer)
-            guard let board else { return }
-            board.write(content.items.map { ($0.offered.inline, Array($0.offered.fetched.keys)) })
-            // Our own write isn't a copy to send back.
-            _ = board.synchronize()
-            written = content
+            prefetch(content, as: peer.prefetch) { [self] in
+                // Replaced meanwhile, by a copy here or from another Mac, or nobody shares any more.
+                guard current === content, let board else { return }
+                board.write(content.items.map { item in
+                    let promised = item.offered.fetched.keys.filter { item.cache[$0] == nil }
+                    return (item.offered.inline.merging(item.cache) { old, _ in old }, promised)
+                })
+                // Our own write isn't a copy to send back.
+                _ = board.synchronize()
+                written = content
+            }
         }
+    }
+
+    /// Fetches the types of a copy from elsewhere that fit `prefetch`, text
+    /// before images, then calls `done` on the queue: when they've arrived,
+    /// or after its wait with the rest still on their way.
+    private func prefetch(_ content: Content, as prefetch: Prefetch, then done: @escaping @Sendable () -> Void) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let order = Self.sharedTypes.map(\.rawValue)
+        var budget = prefetch.bytes
+        var wanted: [(item: Int, type: String)] = []
+        for (index, item) in content.items.enumerated() {
+            let types = item.offered.fetched.keys.sorted {
+                (order.firstIndex(of: $0) ?? order.count, $0) < (order.firstIndex(of: $1) ?? order.count, $1)
+            }
+            // A Mac that doesn't send sizes gets fetched from only when something pastes.
+            for type in types {
+                guard let size = item.offered.sizes?[type], size <= budget else { continue }
+                budget -= size
+                wanted.append((index, type))
+            }
+        }
+        guard !wanted.isEmpty else { return done() }
+        let countdown = Countdown(wanted.count, done)
+        for (index, type) in wanted {
+            // Replies come on the queue.
+            load(content, item: index, type: type) { _ in countdown.tick() }
+        }
+        queue.asyncAfter(deadline: .now() + prefetch.wait) { countdown.finish() }
     }
 
     /// An app here pastes a type the other Mac offered: fetches it and puts
     /// it on the pasteboard. macOS calls this on the main thread, and the
-    /// pasting app waits meanwhile, so it gives up after `promiseTimeout`.
+    /// pasting app waits meanwhile, so it gives up after `promiseTimeout`,
+    /// counting both the fetch and the wait for the queue, which may be
+    /// stuck reading a slow copy made here.
     private func keepPromise(item: PasteboardItemID, type: String) -> OSStatus {
         let failed = OSStatus(badPasteboardFlavorErr)
         // Only a read on our own queue could ask from there, and that queue is the one that would answer.
         guard !ClipboardReference.isOnQueue else { return failed }
         let index = Int(bitPattern: item) - 1
+        let deadline = DispatchTime.now() + Self.promiseTimeout
         let arrived = DispatchSemaphore(value: 0)
         let result = PromiseResult()
         queue.async { [self] in
@@ -292,20 +362,30 @@ public final class SharedClipboard: @unchecked Sendable {
             }
         }
         let started = Date()
-        guard arrived.wait(timeout: .now() + Self.promiseTimeout) == .success, let data = result.data else {
+        var waited: Int { Int(Date().timeIntervalSince(started) * 1000) }
+        guard arrived.wait(timeout: deadline) == .success else {
+            log.error("gave up on \(type, privacy: .public) for a paste after \(waited) ms; it's still on its way")
+            return failed
+        }
+        guard let data = result.data else {
             log.error("could not fetch \(type, privacy: .public) for a paste")
             return failed
         }
-        let waited = Int(Date().timeIntervalSince(started) * 1000)
-        log.notice("fetched \(type, privacy: .public) for a paste: \(data.count) bytes in \(waited) ms")
-        return queue.sync {
+        let handed = DispatchSemaphore(value: 0)
+        queue.async { [self] in
+            defer { handed.signal() }
             // Replaced meanwhile: the pasteboard no longer holds this promise.
-            guard written === result.content, let board else { return failed }
-            let status = board.fulfill(item: item, type: type, data: data)
+            guard written === result.content, let board else { return }
+            result.status = board.fulfill(item: item, type: type, data: data)
             // Handing it over isn't a copy either.
             _ = board.synchronize()
-            return status
         }
+        guard handed.wait(timeout: deadline) == .success else {
+            log.error("gave up on \(type, privacy: .public) for a paste after \(waited) ms: the pasteboard is busy")
+            return failed
+        }
+        log.notice("fetched \(type, privacy: .public) for a paste: \(data.count) bytes in \(waited) ms")
+        return result.status
     }
 
     // MARK: Serving fetches
@@ -362,6 +442,29 @@ public final class SharedClipboard: @unchecked Sendable {
     private final class PromiseResult: @unchecked Sendable {
         var content: Content?
         var data: Data?
+        var status = OSStatus(badPasteboardFlavorErr)
+    }
+
+    /// Calls `done` once: after `count` ticks or `finish`. Confined to the clipboard's queue.
+    private final class Countdown: @unchecked Sendable {
+        private var remaining: Int
+        private var done: (@Sendable () -> Void)?
+
+        init(_ count: Int, _ done: @escaping @Sendable () -> Void) {
+            remaining = count
+            self.done = done
+        }
+
+        func tick() {
+            remaining -= 1
+            if remaining == 0 { finish() }
+        }
+
+        func finish() {
+            let done = done
+            self.done = nil
+            done?()
+        }
     }
 
     /// What the clipboard holds, as offered to peers. Confined to the clipboard's queue.
@@ -396,11 +499,15 @@ public final class SharedClipboard: @unchecked Sendable {
             self.sourceOfferID = sourceOfferID
         }
 
-        /// Tells one copy's contents from another's.
-        var signature: [PasteboardOfferItem] { items.map(\.offered) }
+        /// Whether these are the same contents, by inline data and digests.
+        func holds(_ other: [PasteboardOfferItem]) -> Bool {
+            items.count == other.count && zip(items, other).allSatisfy {
+                $0.offered.inline == $1.inline && $0.offered.fetched == $1.fetched
+            }
+        }
 
         var offer: PasteboardOffer {
-            PasteboardOffer(offerID: offerID, origin: origin, copy: copy, items: signature)
+            PasteboardOffer(offerID: offerID, origin: origin, copy: copy, items: items.map(\.offered))
         }
     }
 }

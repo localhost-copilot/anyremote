@@ -135,9 +135,10 @@ public struct WindowSummary: Codable, Hashable, Sendable {
 /// Short text travels in the offer, so pasting it never waits. Every other
 /// type (rich text, images, long text) is only named here, with a digest
 /// of its bytes, and fetched over the transfer connection
-/// (`TransferMessage.pasteboard`) when something pastes it, so a large
-/// copy never holds up input or the pings that keep the connection, and
-/// one that is never pasted never crosses the network.
+/// (`TransferMessage.pasteboard`), so a large copy never holds up input
+/// or the pings that keep the connection. The receiver fetches small types
+/// right away and the rest only when something pastes them, so a large
+/// copy that is never pasted never crosses the network.
 public struct PasteboardOffer: Codable, Equatable, Sendable {
     /// A type larger than this is not shared (it would be held in memory
     /// on both Macs); the item's other types still are.
@@ -169,10 +170,15 @@ public struct PasteboardOfferItem: Codable, Equatable, Sendable {
     /// identifier. With the inline data it tells one copy from another
     /// without fetching anything.
     public var fetched: [String: Data]
+    /// The byte count of each fetched type, so the receiver knows which are
+    /// small enough to fetch before anything asks. Nil from Macs before
+    /// v0.32.1; not part of what tells copies apart.
+    public var sizes: [String: Int]?
 
-    public init(inline: [String: Data] = [:], fetched: [String: Data] = [:]) {
+    public init(inline: [String: Data] = [:], fetched: [String: Data] = [:], sizes: [String: Int]? = nil) {
         self.inline = inline
         self.fetched = fetched
+        self.sizes = sizes
     }
 }
 
