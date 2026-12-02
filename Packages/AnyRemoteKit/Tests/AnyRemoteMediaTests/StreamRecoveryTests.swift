@@ -8,39 +8,43 @@ import Testing
 /// waiting for the picture to change again (one desktop strip stuck while
 /// the others moved).
 @Suite(.serialized) struct StreamRecoveryTests {
+    // A long delay, so a loaded machine can't stretch the gaps between the
+    // frames below into pauses; the checks wait for the resends to come.
+
     @Test func resendsTheLastFrameOfAPause() async throws {
         let sent = Sent()
-        let resend = TrailingFrameResend { sent.append($0) }
+        let resend = TrailingFrameResend(delay: .milliseconds(300)) { sent.append($0) }
         resend.sent([Data([1])], streamID: 1)
         resend.sent([Data([2])], streamID: 1) // replaces the first: only the last goes again
         resend.sent([Data([3])], streamID: 2)
-        try await Task.sleep(for: .milliseconds(200))
+        try await Self.waitFor { sent.values.count >= 2 }
+        try await Task.sleep(for: .milliseconds(100))
         #expect(Set(sent.values) == [[Data([2])], [Data([3])]])
     }
 
     @Test func resendsOnlyTheLastFragmentOfALargeFrame() async throws {
         let sent = Sent()
-        let resend = TrailingFrameResend { sent.append($0) }
-        let datagrams = (0..<40).map { Data([UInt8($0)]) }
-        resend.sent(datagrams, streamID: 1)
-        try await Task.sleep(for: .milliseconds(200))
+        let resend = TrailingFrameResend(delay: .milliseconds(300)) { sent.append($0) }
+        resend.sent((0..<40).map { Data([UInt8($0)]) }, streamID: 1)
+        try await Self.waitFor { !sent.values.isEmpty }
         #expect(sent.values == [[Data([39])]])
     }
 
     @Test func movingStreamsAndStoppedOnesAreNotResent() async throws {
         let sent = Sent()
-        let resend = TrailingFrameResend { sent.append($0) }
-        for index in 0..<6 {
-            resend.sent([Data([UInt8(index)])], streamID: 1)
-            try await Task.sleep(for: .milliseconds(16))
-        }
-        // Only the last, after the pause.
-        try await Task.sleep(for: .milliseconds(200))
+        let resend = TrailingFrameResend(delay: .milliseconds(300)) { sent.append($0) }
+        // A moving stream: only its last frame goes again, after it stops.
+        for index in 0..<6 { resend.sent([Data([UInt8(index)])], streamID: 1) }
+        try await Self.waitFor { !sent.values.isEmpty }
         #expect(sent.values == [[Data([5])]])
         resend.sent([Data([9])], streamID: 1)
         resend.cancel()
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(600))
         #expect(sent.values == [[Data([5])]])
+    }
+
+    private static func waitFor(_ condition: () -> Bool) async throws {
+        for _ in 0..<500 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
     }
 
     /// Nothing arrives at all (the first keyframe, or the one asked for
@@ -49,7 +53,7 @@ import Testing
         let requests = Counter()
         let receiver = WindowStreamReceiver(streamID: 1, onFrame: { _ in }, onKeyframeRequest: { requests.increment() })
         defer { receiver.close() }
-        try await Task.sleep(for: .milliseconds(650))
+        try await Self.waitFor { requests.value >= 3 }
         #expect(requests.value >= 3)
     }
 
@@ -70,11 +74,12 @@ import Testing
         #expect(requests.value == before)
         let parts = try Self.datagrams(frames[1])
         #expect(parts.count > 1)
+        let sentPart = HostClock.nowNanos()
         receiver.receive(Array(parts.prefix(1)))
-        try await Task.sleep(for: .milliseconds(150))
-        #expect(requests.value == before) // still arriving, maybe
-        try await Task.sleep(for: .milliseconds(400))
+        try await Self.waitFor { requests.value > before }
         #expect(requests.value > before)
+        // Not while the rest may still be on its way.
+        #expect(HostClock.nowNanos() - sentPart >= 250_000_000)
     }
 
     /// The next keyframe waits for the link to carry those sent; strips that

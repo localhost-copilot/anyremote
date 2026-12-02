@@ -21,6 +21,7 @@ import Foundation
 /// frame comes first, so this adds no delay.
 final class TrailingFrameResend: @unchecked Sendable {
     static let delay: DispatchTimeInterval = .milliseconds(60)
+    private let delay: DispatchTimeInterval
     /// Frames of at most this many datagrams go again whole.
     static let wholeFrameDatagrams = 16
 
@@ -32,7 +33,9 @@ final class TrailingFrameResend: @unchecked Sendable {
     private var sent: UInt64 = 0
     private var cancelled = false
 
-    init(send: @escaping @Sendable ([Data]) -> Void) {
+    /// - Parameter delay: tests only; streams use `TrailingFrameResend.delay`.
+    init(delay: DispatchTimeInterval = TrailingFrameResend.delay, send: @escaping @Sendable ([Data]) -> Void) {
+        self.delay = delay
         self.send = send
     }
 
@@ -45,7 +48,7 @@ final class TrailingFrameResend: @unchecked Sendable {
         let number = sent
         latest[streamID] = (number, again)
         lock.unlock()
-        queue.asyncAfter(deadline: .now() + Self.delay) { [weak self] in
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             self?.resend(streamID: streamID, ifStill: number)
         }
     }
