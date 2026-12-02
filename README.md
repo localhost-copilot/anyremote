@@ -244,8 +244,11 @@ the display that window is on.
 
 - **Fit Desktop to Window** (⌃⌥⌘R, on by default): the host's desktop takes
   the window's size — resize it, zoom it or make it full screen and the host
-  rearranges for it, always 1:1 at 2x — and gets its own resolution back
-  when the window closes. Turned off, the window keeps the display's aspect
+  rearranges for it, always 1:1 at 2x. When the window closes or you turn
+  off **Fit Desktop to Window**, the host returns to its own resolution.
+  Windows that macOS moved or shrank during the resize go back to their
+  original places and sizes. Windows you moved or resized while using the
+  remote desktop keep your changes. With fitting off, the window keeps the display's aspect
   ratio and scales the picture (area-filtered, so text stays crisp).
 - Every key goes to the host (⌘M and ⌃⌘F included), except ⌃⌥⌘ shortcuts.
   With **Send System Shortcuts to Desktop** (⌃⌥⌘K, on by default) so do
@@ -256,13 +259,42 @@ Mirrors and desktops can be open at the same time.
 
 ### Several viewers
 
-Up to four Macs can be connected to one Mac at once, and each can see and
-control it. Viewers of the same display and video format share one capture
+Up to four devices can be connected to one Mac at once, and each can see and
+control it. Viewers of the same display, video format and strip count share one capture
 and one encode, so a second Mac viewer costs the host almost nothing. The
 first viewer's window sets the display's dynamic resolution. Each encode
-runs at the bit rate the slowest viewer of that format can sustain. A fifth
+runs at the bit rate its slowest viewer can sustain. A viewer that asks for
+less than 60 fps caps its shared encode at the lowest such request. A fifth
 viewer can only get in by taking over, which ends the longest-connected
 session.
+
+### Terminals and Agents
+
+The next version of AnyRemote for Android can show and use the terminals
+and coding agents running in herdr on this Mac. Install [herdr](https://herdr.dev/)
+on the Mac and turn on **Allow Terminals and Agents** in AnyRemote Settings.
+It is off by default. An individually paired device using this feature can
+run commands as your macOS account. Use **Retry** on the phone after installing
+herdr or turning on the setting.
+
+AnyRemote looks for `hc` in `~/.local/bin`, in herdr-core's current Mac
+app bundle, on the host's PATH, and then on the login shell's PATH.
+Each viewer can open up to four channels. Each has its own sealed
+connection and its own `hc connect` process group, separate from screen
+sharing, input and file transfers. The host copies the bytes between the
+connection and that process without recording their contents. The menu bar
+shows when this access is in use. Closing a channel, disconnecting its
+viewer or turning the setting off closes the bridge and its process group.
+Herdr itself and the terminals it is running continue independently.
+
+### Android desktop video
+
+Most viewers receive the desktop in four strips. A phone that decodes a
+single picture more smoothly can ask for one whole-desktop HEVC stream.
+The host acknowledges the strip count and can encode a separate stream
+for another device that uses four. The phone can also cap the desktop at
+45 or 30 fps if its decoder falls behind. Older hosts keep a minimum of
+60 fps.
 
 ### Keyboard
 
@@ -515,17 +547,20 @@ AnyRemote Microphone ← feed ← jitter buffer ←── UDP ── AAC-ELD ←
   in `welcome`. Older hosts omit it, so Main-only viewers can ask users
   to update the Mac before opening video. Both additions are optional on
   protocol 24.
-- **Strips** — a desktop goes out as four horizontal strips, like Apple
+- **Strips** — a desktop normally goes out as four horizontal strips, like Apple
   Screen Sharing's tiles: one capture, a GPU blit of the strips
   ScreenCaptureKit reports as changed, one HEVC session and stream ID per
   strip. Typing costs a quarter of a full-screen encode. Frames are dropped
   whole: one host frame's strips are in the encoders at a time. The viewer
   shows a host frame once all its strips are decoded (or, after a loss,
   when the next frame starts or 33 ms pass), so a frame never shows half old.
+  An optional `authenticate.videoCapabilities.maxDesktopStrips` requests 1
+  or 4. The host uses 4 for other values and acknowledges the effective count
+  in `welcome.maxDesktopStrips`. With one stream, the frame has no strip metadata.
 - **Sessions** — each viewer has its own session and keys. There is one
-  capture and encode per display and format. Viewers of that format seal
-  the same datagrams with their own keys. Both formats follow one desktop
-  size when an audience needs both. Stream IDs are unique across sessions.
+  capture and encode per display, chroma format and strip count. Viewers of
+  that encode seal the same datagrams with their own keys. The encodes follow
+  one desktop size. Stream IDs are unique across sessions.
 - **Sound** — while the viewer asks for it (`audio(enabled:)`) and shows
   something, the host taps the scope's processes with Core Audio process
   taps: one private tap per audio process whose PID, or responsible process
@@ -598,12 +633,15 @@ AnyRemote Microphone ← feed ← jitter buffer ←── UDP ── AAC-ELD ←
   **Video Quality** (the picker's toolbar, or a Mac's context menu) caps
   each stream from that Mac, 6–120 Mbps, for slow or metered networks; it
   is stored per paired Mac and applies to open windows at once.
-- **Frame rate** — 60 fps unless the viewer asks for more (**Video
+- **Frame rate** — 60 fps by default (**Video
   Quality** › Frame Rate: 60, 90, 120 or 144 Hz, stored per paired Mac;
   `ControlMessage.frameRate`). The host's virtual displays (remote windows,
   and the desktop's dynamic-resolution stand-in) refresh at that rate and
   captures follow it, open ones included. A desktop shown at its own
-  resolution stays at its physical screen's refresh rate.
+  resolution stays at its physical screen's refresh rate. Android can request
+  30 or 45 fps. The encoder admits complete pictures at that cadence even
+  when the capture source samples faster. Unsupported rates round to the
+  nearest supported rate.
 - **Input** — mouse, scroll and keys as `CGEvent`s posted at the HID tap, at
   points relative to the window's top-left (frozen during a press so
   title-bar drags work). Focus via AX `AXFrontmost` + `AXMain` + `AXRaise`.
@@ -651,8 +689,10 @@ AnyRemote Microphone ← feed ← jitter buffer ←── UDP ── AAC-ELD ←
   window's size. The host makes a HiDPI `CGVirtualDisplay` of that size,
   puts it in the display's place, has the display mirror it (`.forSession`,
   so macOS undoes it if the app quits) and switches the capture over within
-  the same stream. Requests are coalesced and clamped to 640×400–3840×2400
-  pt.
+  the same stream. When the physical display returns to its original mode,
+  the host restores eligible window frames that still match the layout left
+  by display changes. Requests are coalesced and clamped to
+  640×400–3840×2400 pt.
 - **Drag and drop** — the drag a person sees is always this Mac's own
   `NSDraggingSession`; the host mirrors it invisibly. *Host to viewer:*
   during an injected left press the host polls the drag pasteboard
@@ -825,7 +865,8 @@ open AnyRemote.xcodeproj            # or build from the command line:
 xcodebuild -project AnyRemote.xcodeproj -scheme AnyRemote -configuration Debug \
     -derivedDataPath build CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
 
-swift test --package-path Packages/AnyRemoteKit     # 189 tests incl. VT and AAC-ELD round trips and network sessions
+swift test --package-path Packages/AnyRemoteKit     # 198 tests, including opt-in cases
+ANYREMOTE_TEST_HERDR=1 swift test --package-path Packages/AnyRemoteKit --filter HerdrBridgeTests
 swift build -c release --package-path Packages/AnyRemoteKit --product anyremote-bench
 Packages/AnyRemoteKit/.build/release/anyremote-bench --network --synthetic 940x700 --seconds 6
 Packages/AnyRemoteKit/.build/release/anyremote-bench --tiles [--strips 4]   # full frame vs strips

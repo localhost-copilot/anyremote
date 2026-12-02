@@ -61,6 +61,13 @@ public struct HostSettings: Codable, Equatable, Sendable {
     public var virtualDisplayHeight: Int
     /// Optional so settings saved before it existed still decode.
     private var mutesSharedSound: Bool?
+    /// Optional so existing settings keep terminal access off.
+    private var sharesHerdr: Bool?
+
+    public var allowsTerminalsAndAgents: Bool {
+        get { sharesHerdr ?? false }
+        set { sharesHerdr = newValue }
+    }
 
     /// Apps whose sound plays on a viewer go quiet on this Mac meanwhile.
     public var mutesSoundWhileShared: Bool {
@@ -91,16 +98,18 @@ public struct HostSettings: Codable, Equatable, Sendable {
 
 public final class HostSettingsStore: @unchecked Sendable {
     private let lock = NSLock()
+    private let directory: URL
     private var current: HostSettings
     private static let fileName = "host.json"
 
-    public init() {
-        if let data = AnyRemoteStorage.read(Self.fileName),
+    public init(directory: URL = AnyRemoteStorage.directory) {
+        self.directory = directory
+        if let data = AnyRemoteStorage.read(Self.fileName, in: directory),
            let decoded = try? JSONDecoder().decode(HostSettings.self, from: data) {
             current = decoded
         } else {
             current = .makeDefault()
-            try? Self.persist(current)
+            try? persist(current)
         }
     }
 
@@ -115,7 +124,7 @@ public final class HostSettingsStore: @unchecked Sendable {
         change(&current)
         let snapshot = current
         lock.unlock()
-        do { try Self.persist(snapshot) } catch {
+        do { try persist(snapshot) } catch {
             log.error("saving host settings failed: \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -180,10 +189,10 @@ public final class HostSettingsStore: @unchecked Sendable {
         return removed
     }
 
-    private static func persist(_ settings: HostSettings) throws {
+    private func persist(_ settings: HostSettings) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try AnyRemoteStorage.writePrivate(try encoder.encode(settings), to: fileName)
+        try AnyRemoteStorage.writePrivate(try encoder.encode(settings), to: Self.fileName, in: directory)
     }
 }
 

@@ -287,6 +287,33 @@ private final class Once: @unchecked Sendable {
         var snapshot: [UInt64: (mask: UInt8, arrived: UInt8)] { lock.lock(); defer { lock.unlock() }; return strips }
     }
 
+    @Test(arguments: [30, 45])
+    func desktopCapsWholePicturesAndDrainsTheLatestChangeAtIdle(_ rate: Int) async throws {
+        let received = Received()
+        let encoder = try #require(TiledEncoder(streamIDs: [1, 2, 3, 4], configuration: .init()) { _, output in
+            received.add(output.frame)
+        })
+        defer { encoder.invalidate() }
+        let pixels = try Self.frame(width: 640, height: 368)
+        encoder.setCaptureFrameRate(rate)
+        let clock = ContinuousClock()
+        let start = clock.now
+        for index in 0..<90 {
+            try await clock.sleep(until: start + .microseconds(index * 1_000_000 / 90))
+            encoder.encode(CapturedFrame(pixelBuffer: pixels, captureTimeNanos: UInt64(index + 1),
+                                         deliveredTimeNanos: HostClock.nowNanos(),
+                                         pointSize: CGSize(width: 640, height: 368), scale: 1))
+        }
+        for _ in 0..<100 where received.snapshot[90]?.arrived != 0b1111 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let frames = received.snapshot
+        #expect(frames[90]?.arrived == 0b1111)
+        #expect(frames.count > 1)
+        #expect(frames.count <= rate + 2)
+        #expect(frames.values.allSatisfy { $0.mask == 0b1111 && $0.arrived == $0.mask })
+    }
+
     private static func frame(width: Int = 1920, height: Int = 1080) throws -> CVPixelBuffer {
         var buffer: CVPixelBuffer?
         let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary

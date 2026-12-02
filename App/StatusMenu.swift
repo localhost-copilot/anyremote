@@ -47,7 +47,9 @@ final class StatusMenuController: NSObject, NSWindowDelegate {
         image?.isTemplate = true
         item.button?.image = image
         item.button?.appearsDisabled = !enabled
-        item.button?.toolTip = controlled ? "AnyRemote: " + Self.controlling(settings.status.viewers) : "AnyRemote"
+        var tooltip = controlled ? "AnyRemote: " + Self.controlling(settings.status.viewers) : "AnyRemote"
+        if settings.status.herdrChannelCount > 0 { tooltip += "\n" + Self.herdrInUse }
+        item.button?.toolTip = tooltip
     }
 
     @objc private func clicked(_ sender: NSStatusBarButton) {
@@ -167,6 +169,10 @@ final class StatusMenuController: NSObject, NSWindowDelegate {
 
     private func showClassicMenu() {
         let menu = NSMenu()
+        if settings.status.herdrChannelCount > 0 {
+            menu.addItem(NSMenuItem(title: Self.herdrInUse, action: nil, keyEquivalent: ""))
+            menu.addItem(.separator())
+        }
         let open = NSMenuItem(title: String(localized: "Open AnyRemote Window"), action: #selector(showPicker), keyEquivalent: "0")
         open.keyEquivalentModifierMask = [.control, .option, .command]
         open.target = self
@@ -184,10 +190,12 @@ final class StatusMenuController: NSObject, NSWindowDelegate {
     @objc private func showPicker() { actions.showPicker() }
     @objc private func showSettings() { actions.showSettings() }
 
+    private static var herdrInUse: String { String(localized: "A paired device is using Terminals and Agents") }
+
     /// "“M6” is controlling this Mac", or how many are.
     static func controlling(_ viewers: [HostService.Viewer]) -> String {
         if viewers.count == 1 { return String(localized: "“\(viewers[0].name)” is controlling this Mac") }
-        return String(localized: "\(viewers.count) Macs are controlling this Mac")
+        return String(localized: "\(viewers.count) devices are controlling this Mac")
     }
 }
 

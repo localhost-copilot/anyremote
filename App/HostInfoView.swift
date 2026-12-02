@@ -59,7 +59,7 @@ struct HostInfoSheet: View {
                         }
                     }
                     Picker("Frame Rate", selection: $edited.frameRate) {
-                        ForEach(FrameRate.supported, id: \.self) { Text("\($0) Hz").tag($0) }
+                        ForEach(FrameRate.manualChoices, id: \.self) { Text("\($0) Hz").tag($0) }
                     }
                 }
                 Section {

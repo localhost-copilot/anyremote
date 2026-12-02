@@ -682,6 +682,13 @@ private struct SharingHeader: View {
                     .help("Let Others Control This Mac")
             }
             .padding(.horizontal, 14)
+            if host.status.herdrChannelCount > 0 {
+                Text("A paired device is using Terminals and Agents")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+            }
             ForEach(host.status.viewers) { viewer in
                 HStack(spacing: 10) {
                     Image(systemName: "person.fill")

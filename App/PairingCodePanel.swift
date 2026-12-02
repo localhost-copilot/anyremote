@@ -55,7 +55,7 @@ private struct PairingCodeView: View {
                 .font(.system(size: 44, weight: .semibold, design: .rounded).monospacedDigit())
                 .tracking(4)
                 .textSelection(.enabled)
-            Text("Once paired, “\(prompt.viewerName)” can control this Mac. Only pair with Macs you trust.")
+            Text("Once paired, “\(prompt.viewerName)” can control this Mac. Only pair with devices you trust.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

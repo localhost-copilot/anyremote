@@ -30,17 +30,22 @@ import Testing
         let screen: Screen
     }
 
-    private func makeHost() async throws -> Host {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent("anyremote-tests-\(UUID().uuidString)")
-        setenv("ANYREMOTE_HOME", home.path, 1)
-        let store = HostSettingsStore()
+    private func scratch() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("anyremote-tests-\(UUID().uuidString)")
+    }
+
+    private func makeHost(in home: URL) async throws -> Host {
+        let store = HostSettingsStore(directory: home)
         let service = HostService(settings: store, options: .init(port: 0, advertise: false))
         let screen = Screen()
         service.onPairingRequest = { screen.prompts.append($0) }
         service.onPairingEnded = { screen.ended.append(($0, $1)) }
         try service.start()
+        var listening = false
+        defer { if !listening { service.stop() } }
         for _ in 0..<100 {
             if let port = service.port, port != 0 {
+                listening = true
                 return Host(service: service, store: store,
                             endpoint: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!), screen: screen)
             }
@@ -61,7 +66,9 @@ import Testing
     }
 
     @Test func pairsWithTheCodeShownAndConnectsWithTheNewKey() async throws {
-        let host = try await makeHost()
+        let home = scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let host = try await makeHost(in: home)
         defer { host.service.stop() }
         let pairing = HostPairingClient(endpoint: host.endpoint, viewerName: "Viewer", viewerID: "viewer-id")
         pairing.onCodeShown = { name in
@@ -82,7 +89,9 @@ import Testing
     }
 
     @Test func aWrongCodeCanBeCorrected() async throws {
-        let host = try await makeHost()
+        let home = scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let host = try await makeHost(in: home)
         defer { host.service.stop() }
         let pairing = HostPairingClient(endpoint: host.endpoint, viewerName: "Viewer", viewerID: "viewer-id")
         var rejections = 0
@@ -97,7 +106,9 @@ import Testing
     }
 
     @Test func tooManyWrongCodesEndThePairing() async throws {
-        let host = try await makeHost()
+        let home = scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let host = try await makeHost(in: home)
         defer { host.service.stop() }
         let pairing = HostPairingClient(endpoint: host.endpoint, viewerName: "Guesser", viewerID: "guesser")
         pairing.onCodeShown = { _ in type(into: pairing, from: host, typo: true) }
@@ -112,7 +123,9 @@ import Testing
     }
 
     @Test func pairingCanBeCancelledOnTheHost() async throws {
-        let host = try await makeHost()
+        let home = scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let host = try await makeHost(in: home)
         defer { host.service.stop() }
         let pairing = HostPairingClient(endpoint: host.endpoint, viewerName: "Viewer", viewerID: "viewer-id")
         pairing.onCodeShown = { _ in
@@ -132,7 +145,9 @@ import Testing
     }
 
     @Test func aRevokedKeyNoLongerConnects() async throws {
-        let host = try await makeHost()
+        let home = scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let host = try await makeHost(in: home)
         defer { host.service.stop() }
         let pairing = HostPairingClient(endpoint: host.endpoint, viewerName: "Viewer", viewerID: "viewer-id")
         pairing.onCodeShown = { _ in type(into: pairing, from: host) }
@@ -147,7 +162,9 @@ import Testing
     }
 
     @Test func macsPairedWithTheLegacyCodeStillConnectUntilItIsRemoved() async throws {
-        let host = try await makeHost()
+        let home = scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let host = try await makeHost(in: home)
         defer { host.service.stop() }
         let code = PairingCode.generate()
         host.store.update { $0.pairingCode = code.canonical }
@@ -160,7 +177,9 @@ import Testing
     }
 
     @Test func pairingAgainReplacesTheEarlierKey() async throws {
-        let host = try await makeHost()
+        let home = scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let host = try await makeHost(in: home)
         defer { host.service.stop() }
         var keys: [PairingCredential] = []
         for _ in 0..<2 {

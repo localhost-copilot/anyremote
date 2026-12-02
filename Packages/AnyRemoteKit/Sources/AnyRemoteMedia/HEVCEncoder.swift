@@ -98,6 +98,7 @@ public final class HEVCEncoder: @unchecked Sendable {
     private var sessionSize: (width: Int, height: Int) = (0, 0)
     private var inFlight = false
     private var pending: (frame: CapturedFrame, finished: Finished?)?
+    private var cadence: EncodeCadence
     /// The frame inside the encoder, sent again if the session is given up on
     /// and nothing newer waits (a still window would otherwise stay stale).
     private var inFlightFrame: CapturedFrame?
@@ -122,6 +123,7 @@ public final class HEVCEncoder: @unchecked Sendable {
     public init(configuration: Configuration = .init(), output: @escaping @Sendable (Output) -> Void) {
         self.configuration = configuration
         self.averageBitRate = configuration.averageBitRate
+        self.cadence = EncodeCadence(frameRate: configuration.expectedFrameRate)
         self.output = output
     }
 
@@ -225,13 +227,24 @@ public final class HEVCEncoder: @unchecked Sendable {
     /// hardware encoder adds a whole frame interval of latency per frame.
     public func encode(_ captured: CapturedFrame, finished: Finished? = nil) {
         queue.async { [self] in
-            if inFlight {
-                pending?.finished?(false)
-                pending = (captured, finished)
-            } else {
-                submit(captured, finished: finished)
-            }
+            pending?.finished?(false)
+            pending = (captured, finished)
+            submitPending()
         }
+    }
+
+    func setCaptureFrameRate(_ frameRate: Int) {
+        queue.async { [self] in
+            cadence.frameRate = frameRate
+            submitPending()
+        }
+    }
+
+    private func submitPending() {
+        guard !inFlight, let next = pending else { return }
+        if cadence.wait(on: queue, retry: { [weak self] in self?.submitPending() }) { return }
+        pending = nil
+        submit(next.frame, finished: next.finished)
     }
 
     private func completeInFlight(sent: Bool) {
@@ -241,10 +254,7 @@ public final class HEVCEncoder: @unchecked Sendable {
         let finished = inFlightFinished
         inFlightFinished = nil
         finished?(sent)
-        if let next = pending {
-            pending = nil
-            submit(next.frame, finished: next.finished)
-        }
+        submitPending()
     }
 
     private func submit(_ captured: CapturedFrame, finished: Finished?) {
@@ -347,10 +357,10 @@ public final class HEVCEncoder: @unchecked Sendable {
         let hungFinished = inFlightFinished
         let next = pending ?? inFlightFrame.map { ($0, hungFinished) }
         if pending != nil { hungFinished?(false) }
-        pending = nil
+        pending = next
         inFlightFrame = nil
         inFlightFinished = nil
-        if let next { submit(next.frame, finished: next.finished) }
+        submitPending()
     }
 
     private func makeSession(width: Int, height: Int) -> VTCompressionSession? {

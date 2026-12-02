@@ -185,6 +185,26 @@ public final class ControlConnection: @unchecked Sendable {
     public var onData: (@Sendable (Data) -> Void)?
     public var onClose: (@Sendable (Error?) -> Void)?
 
+    private struct SealedByteReceiver {
+        typealias Receive = @Sendable (Data, @escaping @Sendable () -> Void) -> Void
+        let maximumChunkSize: Int
+        let receive: Receive
+        var maximumFrameLength: Int { 1 + 16 + maximumChunkSize }
+    }
+    private var byteReceiver: SealedByteReceiver?
+
+    /// After an authenticated purpose message, this connection accepts only
+    /// sealed bytes. The receiver releases each chunk before the next is read.
+    /// Call on `queue`; the receiver can release from any queue.
+    public func receiveSealedBytes(maximumChunkSize: Int,
+                                   receive: @escaping @Sendable (Data, @escaping @Sendable () -> Void) -> Void) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        byteReceiver = SealedByteReceiver(maximumChunkSize: maximumChunkSize, receive: receive)
+        onSecured = nil
+        onMessage = nil
+        onData = nil
+    }
+
     public var remoteEndpoint: NWEndpoint? { transport.remoteEndpoint }
     /// The largest IP packet the connection's path carries, once connected.
     public var pathMTU: Int? { transport.pathMTU }
@@ -284,7 +304,7 @@ public final class ControlConnection: @unchecked Sendable {
             guard !closed else { return }
             if let message, var sealer, let body = try? sealer.seal(try ControlCoding.encode(message)) {
                 self.sealer = sealer
-                transport.send(ControlFrame.encode(kind: .sealed, body: body)) { [weak self] in self?.transport.cancel() }
+                transport.send(ControlFrame.encode(kind: .sealed, body: body)) { [self] in transport.cancel() }
             } else {
                 transport.cancel()
             }
@@ -299,27 +319,46 @@ public final class ControlConnection: @unchecked Sendable {
     }
 
     private func receive() {
-        transport.receive(maximumLength: 1 << 20) { [weak self] data, isComplete, error in
-            guard let self else { return }
-            if let data, !data.isEmpty {
-                do {
-                    for (kind, body) in try self.parser.append(data) {
-                        try self.handle(kind: kind, body: body)
-                        if self.closed { return }
-                    }
-                } catch {
-                    self.fail(error)
-                    return
-                }
-            }
-            if let error {
-                self.finish(error)
-            } else if isComplete {
-                self.finish(nil)
-            } else {
-                self.receive()
+        let maximumFrameLength = byteReceiver?.maximumFrameLength ?? ControlFrame.maximumLength
+        transport.receive(maximumLength: min(1 << 20, maximumFrameLength + 4)) { [weak self] data, isComplete, error in
+            guard let self, !self.closed else { return }
+            do {
+                let frames = try self.parser.append(data ?? Data(), maximumLength: maximumFrameLength)
+                self.consume(frames[...], isComplete: isComplete, error: error)
+            } catch {
+                if self.byteReceiver != nil { self.finish(nil) } else { self.fail(error) }
             }
         }
+    }
+
+    private func consume(_ frames: ArraySlice<(ControlFrame.Kind, Data)>, isComplete: Bool, error: Error?) {
+        guard !closed else { return }
+        var remaining = frames
+        do {
+            while let (kind, body) = remaining.popFirst() {
+                if let byteReceiver {
+                    guard kind == .sealedData, body.count > 16, body.count < byteReceiver.maximumFrameLength,
+                          var opener else { return finish(nil) }
+                    let bytes = try opener.open(body)
+                    self.opener = opener
+                    let tail = remaining
+                    byteReceiver.receive(bytes) { [weak self] in
+                        self?.queue.async { [weak self] in
+                            self?.consume(tail, isComplete: isComplete, error: error)
+                        }
+                    }
+                    return
+                }
+                try handle(kind: kind, body: body)
+                if closed { return }
+            }
+        } catch {
+            if byteReceiver != nil { finish(nil) } else { fail(error) }
+            return
+        }
+        if let error { finish(error) }
+        else if isComplete { finish(nil) }
+        else { receive() }
     }
 
     private func handle(kind: ControlFrame.Kind, body: Data) throws {

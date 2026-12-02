@@ -35,6 +35,7 @@ public final class HostService: @unchecked Sendable {
         public var port: UInt16?
         /// Connected viewers, longest-connected first.
         public var viewers: [Viewer] = []
+        public var herdrChannelCount = 0
         public var error: String?
         /// Every viewer's name in one phrase, or nil when none is connected.
         public var viewerName: String? {
@@ -76,6 +77,8 @@ public final class HostService: @unchecked Sendable {
     private var applicationIconCache: [String: Data] = [:]
     /// Virtual displays for remote windows.
     let remoteDisplays = RemoteDisplays(visibleFrame: HostService.visibleFrame(containing:))
+    /// Confined to `queue`. Retains a desktop source while its layout is being restored.
+    private var desktopSources: [CGDirectDisplayID: DisplaySource] = [:]
     /// Bumped whenever the virtual display is wanted again, which cancels a
     /// pending removal.
     private var virtualDisplayGeneration = 0
@@ -90,6 +93,14 @@ public final class HostService: @unchecked Sendable {
     /// Whom each app acts for, which decides where its new windows go.
     /// Confined to `queue`.
     let appActors = AppActors()
+    /// A host-local executable lookup. Tests can supply an isolated hc session.
+    var locateHerdr: @Sendable () -> HerdrCommand? = HerdrCommand.locate
+
+    /// Whether an executable is available to use from the host account.
+    public func isHerdrInstalled() async -> Bool {
+        let locate = locateHerdr
+        return await Task.detached(priority: .userInitiated) { locate() != nil }.value
+    }
 
     /// Called on the main queue.
     public var onStatusChange: (@MainActor @Sendable (Status) -> Void)?
@@ -295,8 +306,12 @@ public final class HostService: @unchecked Sendable {
     }
 
     public func settingsChanged() {
+        let allowHerdr = settings.allowsTerminalsAndAgents
         queue.async { [self] in
-            for session in sessions() { session.updateAudio() }
+            for session in sessions() {
+                if !allowHerdr { session.closeHerdrChannels() }
+                session.updateAudio()
+            }
         }
     }
 
@@ -454,6 +469,26 @@ public final class HostService: @unchecked Sendable {
         session.adoptTransfer(connection, token: token)
     }
 
+    func attachHerdr(_ connection: ControlConnection, from placeholder: HostSession, toSession sessionID: UInt32,
+                     token: Data) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let parent = lock.withLock {
+            pending.removeValue(forKey: placeholder.sessionID)
+            return viewers.first { $0.sessionID == sessionID }
+        }
+        guard let parent else {
+            connection.close(after: .herdrUnavailable(reason: .unavailable))
+            return
+        }
+        parent.adoptHerdr(connection, credentialID: placeholder.credentialID, token: token)
+    }
+
+    func herdrStatusChanged() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let count = sessions().reduce(0) { $0 + $1.herdrChannelCount }
+        updateStatus { $0.herdrChannelCount = count }
+    }
+
     /// Everyone connected, for a refused viewer.
     var activeViewerName: String? {
         lock.lock()
@@ -500,6 +535,19 @@ public final class HostService: @unchecked Sendable {
     }
 
     // MARK: Displays
+
+    func desktopSource(for displayID: CGDirectDisplayID) -> DisplaySource {
+        if let source = desktopSources[displayID] { return source }
+        let source = DisplaySource(displayID: displayID)
+        desktopSources[displayID] = source
+        return source
+    }
+
+    func forgetDesktopSource(_ source: DisplaySource) {
+        guard source.coordinator.isEmpty, source.standIn == nil, !source.layoutBusy,
+              desktopSources[source.displayID] === source else { return }
+        desktopSources[source.displayID] = nil
+    }
 
     /// The virtual displays remote windows are on. Any thread.
     var virtualDisplayIDs: Set<CGDirectDisplayID> { remoteDisplays.displayIDs }

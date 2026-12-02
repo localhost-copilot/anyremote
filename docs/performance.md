@@ -108,6 +108,25 @@ Capture → decoded, no network (`anyremote-bench --tiles`, 3840×2160):
 Eight strips gave nothing more for full-screen motion. `ANYREMOTE_TILES=1`
 on the host sends whole frames (any 2–8 sets the strip count).
 
+Viewers with a decoder that works best with one HEVC session can request
+one whole-desktop stream. The host shares encodes among viewers with the
+same chroma format and strip count.
+
+An Apple M6 on macOS 27.0.1 sustained 60 fps in an encoder-only probe.
+One Main 4:2:0 session at 50 Mbps encoded a cycle of 30 IOSurface-backed
+buffers with a moving text-like pattern. Two runs per size each warmed up
+with 60 frames and encoded all 360 measured frames. Times below are from
+VideoToolbox submission to encoded output.
+
+| Whole-desktop buffer | p50 | p95 |
+|---|---|---|
+| 1200 × 2670 | 4.20–4.28 ms | 6.91–7.06 ms |
+| 3840 × 2160 | 7.99–8.08 ms | 11.22–11.61 ms |
+
+Both sizes fit the 16.67 ms frame interval on this host. The probe measures
+one encoder under synthetic load. Capture, concurrent encoders, and slower
+media engines can change the result.
+
 ## HEVC Main for viewers without RExt (M6, macOS 27.0.1)
 
 AnyRemote Dev against a release `anyremote-bench --host` on loopback,

@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -67,9 +69,18 @@ func ar_tailnet_start(stateDir, hostname, controlURL, authKey *C.char, errorOut 
 	if node.server != nil {
 		return 0
 	}
+	directory := C.GoString(stateDir)
+	if runtime.GOOS == "android" {
+		// Android app processes lack a writable system log or home directory.
+		// The embedded build omits log uploading, but tsnet still initializes
+		// log state. Keep it alongside the app-private node state.
+		if err := os.Setenv("TS_LOGS_DIR", directory); err != nil {
+			return fail(errorOut, err)
+		}
+	}
 	b := newBridge()
 	server := &tsnet.Server{
-		Dir:        C.GoString(stateDir),
+		Dir:        directory,
 		Hostname:   C.GoString(hostname),
 		ControlURL: optional(controlURL),
 		AuthKey:    optional(authKey),

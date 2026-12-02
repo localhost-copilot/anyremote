@@ -34,6 +34,11 @@ struct DesktopModeCoordinator {
         return Mode(streamID: leader.streamID, size: leader.size, frameRate: leader.frameRate)
     }
 
+    /// A capture that is still starting leaves the current display mode in place.
+    var shouldRestoreOriginal: Bool {
+        isEmpty || desiredMode.map { $0.size == nil } == true
+    }
+
     mutating func addViewer(_ sessionID: UInt32, streamID: UInt16, frameRate: Int) {
         viewers.append(Viewer(sessionID: sessionID, streamID: streamID, frameRate: frameRate))
         if captures[streamID] == nil { captures[streamID] = .starting }

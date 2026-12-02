@@ -55,6 +55,7 @@ final class TiledEncoder: @unchecked Sendable {
     /// The newest capture while a host frame is encoding, with the changes of
     /// those it replaced.
     private var waiting: CapturedFrame?
+    private var cadence: EncodeCadence
     /// A strip failed in the batch being encoded: it goes again (after a pause).
     private var batchFailed = false
 
@@ -69,8 +70,11 @@ final class TiledEncoder: @unchecked Sendable {
         self.commandQueue = commandQueue
         self.textureCache = cache
         self.chroma = configuration.chroma
+        self.cadence = EncodeCadence(frameRate: configuration.expectedFrameRate)
         var perStrip = configuration
         perStrip.averageBitRate = configuration.averageBitRate / streamIDs.count
+        // Admit a whole host frame at once. Its strips must share one cadence.
+        perStrip.expectedFrameRate = max(FrameRate.standard, perStrip.expectedFrameRate)
         strips = streamIDs.map { streamID in
             Strip(streamID: streamID, encoder: HEVCEncoder(configuration: perStrip) { output(streamID, $0) })
         }
@@ -79,12 +83,23 @@ final class TiledEncoder: @unchecked Sendable {
     func encode(_ frame: CapturedFrame) {
         queue.async { [self] in
             lastFrame = frame
-            if outstanding > 0 {
-                waiting = Self.merging(frame, into: waiting)
-            } else {
-                split(frame)
-            }
+            waiting = Self.merging(frame, into: waiting)
+            encodeWaiting()
         }
+    }
+
+    func setCaptureFrameRate(_ frameRate: Int) {
+        queue.async { [self] in
+            cadence.frameRate = frameRate
+            encodeWaiting()
+        }
+    }
+
+    private func encodeWaiting() {
+        guard outstanding == 0, let next = waiting else { return }
+        if cadence.wait(on: queue, retry: { [weak self] in self?.encodeWaiting() }) { return }
+        waiting = nil
+        split(next)
     }
 
     /// `frame` with the dirty rects of `earlier`, a frame it replaces unsent.
@@ -110,16 +125,16 @@ final class TiledEncoder: @unchecked Sendable {
         guard outstanding == 0 else { return }
         let failed = batchFailed
         batchFailed = false
-        if let next = waiting {
-            waiting = nil
-            split(next)
+        if waiting != nil {
+            encodeWaiting()
         } else if failed {
             // Resend the failed strips even if nothing changes; paused so an
             // encoder that keeps failing doesn't spin.
             queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
                 guard let self, self.outstanding == 0, self.waiting == nil, var frame = self.lastFrame else { return }
                 frame.dirtyRects = []
-                self.split(frame)
+                self.waiting = frame
+                self.encodeWaiting()
             }
         }
     }
@@ -142,15 +157,12 @@ final class TiledEncoder: @unchecked Sendable {
                 strips[index].needsRefresh = true
                 any = true
             }
-            // Only the strips that need it: no dirty rects. While a frame is
-            // encoding, they go with the next one.
+            // Only the strips that need it. A picture already waiting keeps
+            // its dirty rects so the other changed strips go out with it.
             if any, var lastFrame {
                 lastFrame.dirtyRects = []
-                if outstanding > 0 {
-                    waiting = waiting ?? lastFrame
-                } else {
-                    split(lastFrame)
-                }
+                waiting = waiting ?? lastFrame
+                encodeWaiting()
             }
         }
     }

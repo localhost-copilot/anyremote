@@ -206,6 +206,10 @@ public final class WindowStreamSender: @unchecked Sendable {
     public func setFrameRate(_ frameRate: Int) {
         guard frameRate != self.frameRate else { return }
         self.frameRate = frameRate
+        switch encoding {
+        case let .whole(encoder): encoder.setCaptureFrameRate(frameRate)
+        case let .strips(encoder): encoder.setCaptureFrameRate(frameRate)
+        }
         capture.setFrameRate(frameRate)
     }
 

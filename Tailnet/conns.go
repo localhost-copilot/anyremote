@@ -30,7 +30,7 @@ func socketpair(kind int, buffer int) ([2]int, error) {
 	}
 	for _, fd := range fds {
 		syscall.CloseOnExec(fd)
-		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_NOSIGPIPE, 1)
+		suppressSocketSIGPIPE(fd)
 		if buffer > 0 {
 			syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, buffer)
 			syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, buffer)

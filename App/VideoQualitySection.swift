@@ -46,7 +46,7 @@ struct VideoQualitySection: View {
                 GridRow {
                     Text("Frame Rate").fixedSize()
                     Picker("Frame Rate", selection: $frameRate) {
-                        ForEach(FrameRate.supported, id: \.self) { rate in
+                        ForEach(FrameRate.manualChoices, id: \.self) { rate in
                             Text("\(rate) Hz").tag(rate)
                         }
                     }

@@ -11,6 +11,7 @@ final class HostSettingsModel {
     private(set) var settings: HostSettings
     private(set) var status: HostService.Status
     private(set) var permissions = HostService.permissions
+    private(set) var herdrInstalled: Bool?
     var launchAtLogin = SMAppService.mainApp.status == .enabled
     @ObservationIgnored var onStatusChange: ((HostService.Status) -> Void)?
 
@@ -137,6 +138,17 @@ final class HostSettingsModel {
         service.settingsChanged()
     }
 
+    func setAllowsTerminalsAndAgents(_ value: Bool) {
+        service.settingsStore.update { $0.allowsTerminalsAndAgents = value }
+        settings = service.settingsStore.settings
+        service.settingsChanged()
+        Task { await refreshHerdrAvailability() }
+    }
+
+    func refreshHerdrAvailability() async {
+        herdrInstalled = await service.isHerdrInstalled()
+    }
+
     func setSharesClipboard(_ value: Bool) {
         sharesClipboard = value
         ClipboardSharing.isEnabled = value
@@ -189,15 +201,16 @@ struct HostSettingsView: View {
             sharingSection
             if model.settings.isEnabled { permissionsSection }
             if model.settings.isEnabled { pairingSection }
+            if model.settings.isEnabled { herdrSection }
             TailscaleSettingsSection(tailnet: tailnet)
             Section("Display") {
                 Toggle(isOn: Binding(
                     get: { model.settings.virtualDisplay != .never },
                     set: { model.setVirtualDisplay($0 ? .automatic : .never) })) {
-                    Text("Match the Other Mac's Screens")
+                    Text("Match the Controlling Device’s Screens")
                     Text(model.settings.virtualDisplay == .never
-                     ? "Windows controlled from another Mac stay on this Mac's screens and can be no larger than them. When one goes full screen, your other windows move aside."
-                     : "Windows controlled from another Mac move to virtual displays the size of its screens, out of the way of yours. They can be as large as those screens and go full screen without moving your windows, and move back when it disconnects.")
+                     ? "Remotely controlled windows stay on this Mac's screens and can be no larger than them. When one goes full screen, your other windows move aside."
+                     : "Remotely controlled windows move to virtual displays that match the controlling device’s screens. They can go full screen without moving your other windows, and they move back when the device disconnects.")
                 }
             }
             Section("Sound") {
@@ -207,7 +220,7 @@ struct HostSettingsView: View {
                     .font(.callout).foregroundStyle(.secondary)
                 Toggle("Mute This Mac While Its Sound Plays Elsewhere", isOn: Binding(
                     get: { model.settings.mutesSoundWhileShared }, set: { model.setMutesSoundWhileShared($0) }))
-                Text("When another Mac controls this one, the apps it listens to go quiet here.")
+                Text("When another device controls this Mac, the apps it listens to go quiet here.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             microphoneSection
@@ -264,10 +277,30 @@ struct HostSettingsView: View {
         .frame(width: 540)
         .frame(minHeight: 560)
         .onAppear { model.refreshPermissions() }
+        .task { await model.refreshHerdrAvailability() }
         .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in model.refreshPermissions() }
     }
 
     // MARK: Sections
+
+    private var herdrSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { model.settings.allowsTerminalsAndAgents },
+                set: { model.setAllowsTerminalsAndAgents($0) })) {
+                Text("Allow Terminals and Agents")
+                Text("Paired devices can see and use the terminals and coding agents running in herdr on this Mac, and run commands as you.")
+            }
+            if model.herdrInstalled == false {
+                LabeledContent {
+                    Link("herdr.dev", destination: URL(string: "https://herdr.dev")!)
+                } label: {
+                    Text("herdr isn’t installed on this Mac")
+                }
+                .font(.callout)
+            }
+        }
+    }
 
     private var microphoneSection: some View {
         Section("Microphone") {
@@ -300,7 +333,7 @@ struct HostSettingsView: View {
         Section {
             Toggle(isOn: Binding(get: { model.settings.isEnabled }, set: { model.setEnabled($0) })) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Allow Other Macs to Control This Mac").font(.headline)
+                    Text("Allow Other Devices to Control This Mac").font(.headline)
                     Text(statusText).font(.callout).foregroundStyle(statusColor)
                 }
             }
@@ -317,8 +350,8 @@ struct HostSettingsView: View {
 
     private var permissionsSection: some View {
         Section {
-            permissionRow("Screen Recording", detail: "Lets the other Mac see window contents", permission: .screenRecording)
-            permissionRow("Accessibility", detail: "Lets the other Mac click, type, resize windows and use menus",
+            permissionRow("Screen Recording", detail: "Lets the controlling device see window contents", permission: .screenRecording)
+            permissionRow("Accessibility", detail: "Lets the controlling device click, type, resize windows and use menus",
                           permission: .accessibility)
         } header: {
             HStack {
@@ -343,7 +376,7 @@ struct HostSettingsView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     } icon: {
-                        Image(systemName: "macmini")
+                        Image(systemName: "link")
                     }
                     Spacer()
                     Button("Remove…") { model.confirmRemoval(of: viewer) }
@@ -365,12 +398,12 @@ struct HostSettingsView: View {
                 }
             }
             if model.settings.viewers.isEmpty, model.settings.legacyCode == nil {
-                Text("No Mac is paired with this one yet.").foregroundStyle(.secondary)
+                Text("No devices are paired with this Mac yet.").foregroundStyle(.secondary)
             }
         } header: {
-            Text("Paired Macs")
+            Text("Paired Devices")
         } footer: {
-            Text("To pair another Mac, choose this Mac in AnyRemote on it. This Mac then shows a six-digit code to enter there.")
+            Text("To pair a device, choose this Mac in AnyRemote for Mac or Android. This Mac shows a six-digit code to enter on that device.")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }
@@ -378,10 +411,10 @@ struct HostSettingsView: View {
     // MARK: Helpers
 
     private var statusText: String {
-        if !model.settings.isEnabled { return String(localized: "Off: other Macs can’t connect to this Mac") }
+        if !model.settings.isEnabled { return String(localized: "Off: other devices can’t connect to this Mac") }
         if let error = model.status.error { return String(localized: "Error: \(error)") }
         if model.status.viewerName != nil { return String(localized: "Being controlled") }
-        if !model.permissions.allGranted { return String(localized: "Permissions missing; the other Mac won’t work properly when it connects") }
+        if !model.permissions.allGranted { return String(localized: "Some permissions are missing. Remote control may be limited.") }
         if model.status.isListening { return String(localized: "Ready, waiting for a connection (port \(String(model.status.port ?? 0)))") }
         return String(localized: "Starting…")
     }
@@ -425,7 +458,7 @@ private struct TailscaleSettingsSection: View {
         Section("Tailscale") {
             Toggle(isOn: Binding(get: { tailnet.isEnabled }, set: { tailnet.setEnabled($0) })) {
                 Text("Connect Through Tailscale")
-                Text("AnyRemote joins your tailnet as a device of its own, so this Mac and the other Macs on it reach each other from any network, without the Tailscale app.")
+                Text("AnyRemote joins your tailnet as its own device. Other devices on the tailnet can reach this Mac without running the Tailscale app here.")
             }
             if tailnet.isEnabled { state }
         }
@@ -473,7 +506,7 @@ private struct TailscaleSettingsSection: View {
             }
             if let expiry = device.keyExpiry {
                 let soon = expiry.timeIntervalSinceNow < 14 * 24 * 3600
-                Text("Its key expires on \(expiry.formatted(date: .abbreviated, time: .omitted)). Turn off key expiry for this device in the Tailscale admin console, so other Macs can still reach it after that.")
+                Text("Its key expires on \(expiry.formatted(date: .abbreviated, time: .omitted)). Turn off key expiry for this device in the Tailscale admin console, so other devices can still reach it after that.")
                     .font(.callout).foregroundStyle(soon ? .orange : .secondary)
             }
         }

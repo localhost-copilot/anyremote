@@ -8,8 +8,8 @@
 "Add a Mac by Address" = "按地址添加 Mac";
 "Add by Address…" = "按地址添加…";
 "Address" = "地址";
-"Allow Other Macs to Control This Mac" = "允许其他 Mac 控制这台 Mac";
-"Another Mac took over control." = "另一台 Mac 接管了控制。";
+"Allow Other Devices to Control This Mac" = "允许其他设备控制这台 Mac";
+"Another device took over control." = "另一台设备接管了控制。";
 "AnyRemote Settings" = "AnyRemote 设置";
 "Being controlled" = "正在被控制";
 "Cancel" = "取消";
@@ -47,8 +47,8 @@
 "It appears automatically once it’s on and running AnyRemote." = "它开机并运行 AnyRemote 后会自动出现。";
 "Language" = "语言";
 "Later" = "稍后";
-"Lets the other Mac click, type, resize windows and use menus" = "让对方点击、打字、调整窗口大小、使用菜单";
-"Lets the other Mac see window contents" = "让对方看到窗口内容";
+"Lets the controlling device click, type, resize windows and use menus" = "允许控制设备点击、输入、调整窗口大小和使用菜单";
+"Lets the controlling device see window contents" = "允许控制设备看到窗口内容";
 "Minimize" = "最小化";
 "My Macs" = "我的 Mac";
 "Name" = "名称";
@@ -58,7 +58,7 @@
 "No other Macs found" = "没有发现其他 Mac";
 "No paired Macs yet" = "还没有配对的 Mac";
 "OK" = "好";
-"Off: other Macs can’t connect to this Mac" = "已关闭：其他 Mac 连不上这台 Mac";
+"Off: other devices can’t connect to this Mac" = "已关闭：其他设备无法连接这台 Mac";
 "Offline" = "不在线";
 "On “%@”, click the AnyRemote icon in the menu bar and choose ⋯ › Show Pairing Code." = "在「%@」上点菜单栏的 AnyRemote 图标，选 ⋯ › 显示配对码。";
 "Online" = "在线";
@@ -79,7 +79,7 @@
 "Pairing Code" = "配对码";
 "Paste" = "粘贴";
 "Permissions" = "权限";
-"Permissions missing; the other Mac won’t work properly when it connects" = "缺少权限，对方连上后无法正常使用";
+"Some permissions are missing. Remote control may be limited." = "缺少部分权限，远程控制可能受限。";
 "Quit AnyRemote" = "退出 AnyRemote";
 "Ready" = "已就绪";
 "Ready, waiting for a connection (port %@)" = "已就绪，等待连接（端口 %@）";
@@ -105,7 +105,7 @@
 "Switch to This Window" = "切换到这个窗口";
 "Take Over" = "接管控制";
 "That Mac didn’t respond. Make sure it’s on, AnyRemote is running, and it’s on the same network." = "那台 Mac 没有响应。确认它已开机、AnyRemote 在运行，并且在同一网络。";
-"That Mac has turned off “Allow Other Macs to Control This Mac”." = "那台 Mac 关闭了「允许其他 Mac 控制」。";
+"That Mac has turned off “Allow Other Devices to Control This Mac”." = "那台 Mac 关闭了「允许其他设备控制这台 Mac」。";
 "That Mac is being controlled by someone else." = "那台 Mac 正被其他人控制。";
 "That Mac is being controlled by “%@”." = "那台 Mac 正被「%@」控制。";
 "The connection was closed." = "连接被关闭了。";
@@ -123,7 +123,7 @@
 "Wrong pairing code" = "配对码错误";
 "“%@” has no open windows." = "「%@」上没有打开的窗口。";
 "“%@” is controlling this Mac" = "「%@」正在控制这台 Mac";
-"%lld Macs are controlling this Mac" = "%lld 台 Mac 正在控制这台 Mac";
+"%lld devices are controlling this Mac" = "%lld 台设备正在控制这台 Mac";
 "“%@” is offline" = "「%@」现在不在线";
 "“%@” took over control of this Mac." = "「%@」接管了这台 Mac 的控制。";
 "Close on This Mac" = "只在本机关闭";
@@ -216,7 +216,7 @@
 "Play Sound from Other Macs" = "播放其他 Mac 的声音";
 "You hear the apps whose windows are open here, or everything while a full desktop is open." = "你会听到在这里打开了窗口的 App 的声音；打开完整桌面时则听到全部声音。";
 "Mute This Mac While Its Sound Plays Elsewhere" = "声音在别处播放时让这台 Mac 静音";
-"When another Mac controls this one, the apps it listens to go quiet here." = "另一台 Mac 控制这台 Mac 时，它正在收听的 App 在这里不再出声。";
+"When another device controls this Mac, the apps it listens to go quiet here." = "另一台设备控制这台 Mac 时，它正在收听的 App 会在这台 Mac 上静音。";
 
 /* Sound controls (full desktop title bar, Remote menu) */
 "Sound from “%@”" = "来自「%@」的声音";
@@ -292,9 +292,9 @@
 
 /* Drag and drop */
 "Untitled" = "未命名";
-"Match the Other Mac's Screens" = "匹配另一台 Mac 的屏幕";
-"Windows controlled from another Mac move to virtual displays the size of its screens, out of the way of yours. They can be as large as those screens and go full screen without moving your windows, and move back when it disconnects." = "被另一台 Mac 控制的窗口会移到与它的屏幕一样大的虚拟显示器上，不占用你的屏幕。窗口可以和那些屏幕一样大，全屏时也不会挪动你的窗口，它断开连接后窗口会移回原处。";
-"Windows controlled from another Mac stay on this Mac's screens and can be no larger than them. When one goes full screen, your other windows move aside." = "被另一台 Mac 控制的窗口留在这台 Mac 的屏幕上，大小不能超过这些屏幕。其中一个窗口全屏时，你的其他窗口会被移开。";
+"Match the Controlling Device’s Screens" = "匹配控制设备的屏幕";
+"Remotely controlled windows move to virtual displays that match the controlling device’s screens. They can go full screen without moving your other windows, and they move back when the device disconnects." = "远程控制的窗口会移到与控制设备屏幕尺寸相符的虚拟显示器上。这些窗口可以全屏，而无需移动你的其他窗口。设备断开后，窗口会移回原处。";
+"Remotely controlled windows stay on this Mac's screens and can be no larger than them. When one goes full screen, your other windows move aside." = "远程控制的窗口留在这台 Mac 的屏幕上，大小不会超过屏幕。其中一个窗口全屏时，你的其他窗口会移开。";
 
 /* Video quality */
 "Video Quality" = "视频画质";
@@ -347,7 +347,7 @@
 "Release Notes" = "更新说明";
 "Install and Relaunch" = "安装并重新打开";
 "If you choose Later, it installs when AnyRemote quits." = "选择“稍后”的话，会在 AnyRemote 退出时安装。";
-"“%@” is controlling this Mac and is disconnected until AnyRemote is back." = "「%@」正在控制这台 Mac，AnyRemote 重新打开前会断开。";
+"Connected devices will disconnect until AnyRemote is back." = "AnyRemote 重新打开前，已连接的设备会断开。";
 "Remote windows open here close; open them again afterwards." = "这里打开的远程窗口会关闭，之后需要重新打开。";
 "AnyRemote can’t replace itself where it is (%@). Move it to Applications, or replace it with the downloaded copy shown in Finder." = "AnyRemote 无法替换所在位置（%@）的自己。请把它移到“应用程序”文件夹，或者用访达里显示的已下载副本替换它。";
 "Updates" = "更新";
@@ -428,7 +428,7 @@
 "That code isn’t right. Check it and try again." = "配对码不正确，请核对后重试。";
 "“%@” wants to pair with this Mac" = "“%@”想要与这台 Mac 配对";
 "Enter this code on “%@”:" = "请在“%@”上输入此配对码：";
-"Once paired, “%@” can control this Mac. Only pair with Macs you trust." = "配对后，“%@”可以控制这台 Mac。请只与你信任的 Mac 配对。";
+"Once paired, “%@” can control this Mac. Only pair with devices you trust." = "配对后，「%@」可以控制这台 Mac。请只与你信任的设备配对。";
 "Remove “%@”?" = "移除“%@”？";
 "It can no longer control this Mac until it pairs again. If it’s connected now, it’s disconnected." = "在重新配对之前，它将无法控制这台 Mac。如果它正连接着，连接会被断开。";
 "Remove the old pairing code?" = "移除旧配对码？";
@@ -437,9 +437,9 @@
 "Paired %@" = "配对于 %@";
 "Macs paired with the old code" = "用旧配对码配对的 Mac";
 "The 20-character code of AnyRemote before 0.31" = "AnyRemote 0.31 之前的 20 位配对码";
-"No Mac is paired with this one yet." = "还没有 Mac 与这台 Mac 配对。";
-"Paired Macs" = "已配对的 Mac";
-"To pair another Mac, choose this Mac in AnyRemote on it. This Mac then shows a six-digit code to enter there." = "要配对另一台 Mac，请在那台 Mac 的 AnyRemote 中选择这台 Mac。这台 Mac 随后会显示一个六位数配对码，在那里输入即可。";
+"No devices are paired with this Mac yet." = "还没有设备与这台 Mac 配对。";
+"Paired Devices" = "已配对设备";
+"To pair a device, choose this Mac in AnyRemote for Mac or Android. This Mac shows a six-digit code to enter on that device." = "要配对设备，请在 Mac 版或安卓版 AnyRemote 中选择这台 Mac，然后在该设备上输入这台 Mac 显示的六位配对码。";
 "Use this when the Mac isn’t on the same network or doesn’t show up under “Nearby”. Next, you pair with it: it shows a code to enter here." = "当那台 Mac 不在同一网络，或没有出现在“附近”中时使用。添加后进行配对：它会显示一个配对码，在这里输入。";
 "Add" = "添加";
 "Pair once in the AnyRemote window: that Mac shows a code to enter here." = "在 AnyRemote 窗口中配对一次：那台 Mac 会显示一个配对码，在这里输入。";
@@ -447,21 +447,21 @@
 "This Mac is no longer paired with that Mac. Pair them again." = "这台 Mac 已不再与那台 Mac 配对，请重新配对。";
 "The code expired. Pair again to get a new one." = "配对码已过期，请重新配对以获取新的配对码。";
 "The code was wrong too many times. Pair again to get a new one." = "配对码错误次数过多，请重新配对以获取新的配对码。";
-"Another Mac is pairing with that Mac. Try again in a moment." = "另一台 Mac 正在与那台 Mac 配对，请稍后再试。";
+"Another device is pairing with that Mac. Try again in a moment." = "另一台设备正在与那台 Mac 配对，请稍后再试。";
 "That Mac refused pairing after too many wrong codes. Try again in a few minutes." = "由于错误的配对码过多，那台 Mac 暂时拒绝配对，请几分钟后再试。";
 "Pairing was cancelled on that Mac." = "配对已在那台 Mac 上取消。";
 "That Mac runs an older AnyRemote. Update it, then pair again." = "那台 Mac 运行的是旧版 AnyRemote，请更新后再配对。";
 "Tailscale" = "Tailscale";
 "Macs on your tailnet appear here while AnyRemote runs on them." = "tailnet 上运行着 AnyRemote 的 Mac 会出现在这里。";
 "Connect Through Tailscale" = "通过 Tailscale 连接";
-"AnyRemote joins your tailnet as a device of its own, so this Mac and the other Macs on it reach each other from any network, without the Tailscale app." = "AnyRemote 以独立设备的身份加入你的 tailnet，这台 Mac 和 tailnet 上的其他 Mac 在任何网络下都能互相连接，不需要 Tailscale App。";
+"AnyRemote joins your tailnet as its own device. Other devices on the tailnet can reach this Mac without running the Tailscale app here." = "AnyRemote 以独立设备的身份加入你的 tailnet。其他 tailnet 设备可以访问这台 Mac，无需在这台 Mac 上运行 Tailscale App。";
 "The Tailscale app is connected on this Mac, and AnyRemote uses it." = "这台 Mac 上的 Tailscale App 已连接，AnyRemote 直接使用它。";
 "Sign in to Tailscale in your browser to add this Mac to your tailnet." = "在浏览器中登录 Tailscale，把这台 Mac 加入你的 tailnet。";
 "Sign In…" = "登录…";
 "Signed in. The tailnet’s admin has to approve this Mac in the Tailscale admin console." = "已登录。需要 tailnet 管理员在 Tailscale 管理后台批准这台 Mac。";
 "Couldn’t start Tailscale: %@" = "无法启动 Tailscale：%@";
 "Signed In As" = "登录账号";
-"Its key expires on %@. Turn off key expiry for this device in the Tailscale admin console, so other Macs can still reach it after that." = "它的密钥将于 %@ 过期。请在 Tailscale 管理后台为这台设备关闭密钥过期，这样之后其他 Mac 仍能连接它。";
+"Its key expires on %@. Turn off key expiry for this device in the Tailscale admin console, so other devices can still reach it after that." = "它的密钥将于 %@ 过期。在 Tailscale 管理后台为这台设备关闭密钥过期后，其他设备仍能连接它。";
 "No other Mac on the tailnet runs AnyRemote yet." = "tailnet 上还没有其他 Mac 运行 AnyRemote。";
 "Macs on the tailnet running AnyRemote: %@" = "tailnet 上运行 AnyRemote 的 Mac：%@";
 "Sign Out" = "退出登录";
@@ -490,3 +490,7 @@
 "Tries every way at once and takes the local network when it answers, Tailscale otherwise." = "同时尝试所有路线，局域网能通就走局域网，否则走 Tailscale。";
 "Never goes through Tailscale, even when the local network can’t reach that Mac." = "从不经过 Tailscale，即使局域网连不上那台 Mac。";
 "Always goes through Tailscale: for networks where a local connection opens but the picture doesn’t come through." = "始终经过 Tailscale：适用于局域网能连上、但画面过不来的网络。";
+"Allow Terminals and Agents" = "允许访问终端与智能体";
+"Paired devices can see and use the terminals and coding agents running in herdr on this Mac, and run commands as you." = "已配对的设备可以查看和使用这台 Mac 上 herdr 中的终端与编程智能体，并以你的身份运行命令。";
+"A paired device is using Terminals and Agents" = "有已配对的设备正在访问终端与智能体";
+"herdr isn’t installed on this Mac" = "这台 Mac 尚未安装 herdr";

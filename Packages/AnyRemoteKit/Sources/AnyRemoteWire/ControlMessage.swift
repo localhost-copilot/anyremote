@@ -266,10 +266,15 @@ public struct HostWelcome: Codable, Equatable, Sendable {
     /// True when the host applied the viewer's decoder capabilities.
     /// Older hosts omit this even if a viewer advertised capabilities.
     public var videoCapabilitiesHonored: Bool?
+    /// Effective desktop strip count, sent when the viewer requested one.
+    public var maxDesktopStrips: Int?
+    /// Optional services the host can open for this session.
+    public var features: [String]?
 
     public init(hostID: String, hostName: String, datagramPort: UInt16, displays: [DisplaySummary],
                 missingPermissions: [String], version: AppVersionInfo? = nil, tailnetAddresses: [String]? = nil,
-                localAddresses: [String]? = nil, videoCapabilitiesHonored: Bool? = nil) {
+                localAddresses: [String]? = nil, videoCapabilitiesHonored: Bool? = nil,
+                maxDesktopStrips: Int? = nil, features: [String]? = nil) {
         self.hostID = hostID
         self.hostName = hostName
         self.datagramPort = datagramPort
@@ -279,6 +284,8 @@ public struct HostWelcome: Codable, Equatable, Sendable {
         self.tailnetAddresses = tailnetAddresses
         self.localAddresses = localAddresses
         self.videoCapabilitiesHonored = videoCapabilitiesHonored
+        self.maxDesktopStrips = maxDesktopStrips
+        self.features = features
     }
 }
 
@@ -522,11 +529,21 @@ public struct VideoCapabilities: Codable, Equatable, Sendable {
     /// Whether the viewer composites the alpha layer of a child or popup.
     /// A viewer that doesn't can still decode the Main 4:2:0 base layer.
     public var supportsHEVCAlpha: Bool
+    /// One requests a whole desktop frame. Nil retains the host's default.
+    public var maxDesktopStrips: Int?
 
-    public init(supportsHEVC444: Bool, supportsHEVCAlpha: Bool) {
+    public init(supportsHEVC444: Bool, supportsHEVCAlpha: Bool, maxDesktopStrips: Int? = nil) {
         self.supportsHEVC444 = supportsHEVC444
         self.supportsHEVCAlpha = supportsHEVCAlpha
+        self.maxDesktopStrips = maxDesktopStrips
     }
+}
+
+/// Why the host refused a dedicated herdr byte channel.
+public enum HerdrUnavailableReason: String, Codable, Equatable, Sendable {
+    case disabled
+    case notInstalled
+    case unavailable
 }
 
 /// Messages on the sealed control channel. Video and sound travel separately as
@@ -658,6 +675,12 @@ public enum ControlMessage: Codable, Equatable, Sendable {
     /// Only on the transfer connection.
     case transfer(TransferMessage)
 
+    /// First sealed message on a secondary connection to the admitted session.
+    case herdrOpen(sessionID: UInt32, token: Data)
+    /// After this acknowledgement, this connection carries only sealed bytes.
+    case herdrOpened
+    case herdrUnavailable(reason: HerdrUnavailableReason)
+
     // Notifications and badges
     /// Viewer → host, once connected and on every change: which of the
     /// host's notifications and Dock badges to send.
@@ -692,11 +715,13 @@ public enum ControlMessage: Codable, Equatable, Sendable {
 /// The frame rates a viewer may ask for (`ControlMessage.frameRate`).
 public enum FrameRate {
     public static let standard = 60
-    public static let supported = [60, 90, 120, 144]
+    public static let supported = [30, 45, 60, 90, 120, 144]
+    public static let manualChoices = [60, 90, 120, 144]
 
-    /// `rate` within what hosts support.
+    /// The nearest supported rate, preferring the lower rate on a tie.
     public static func clamped(_ rate: Int) -> Int {
-        min(max(rate, supported.first!), supported.last!)
+        let bounded = min(max(rate, supported.first!), supported.last!)
+        return supported.min { abs($0 - bounded) < abs($1 - bounded) }!
     }
 }
 

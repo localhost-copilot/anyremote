@@ -216,8 +216,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// What a relaunch now interrupts, for the update window.
     private func relaunchConsequences() -> [String] {
         var lines: [String] = []
-        if let names = hostService.currentStatus.viewerName {
-            lines.append(String(localized: "“\(names)” is controlling this Mac and is disconnected until AnyRemote is back."))
+        if !hostService.currentStatus.viewers.isEmpty {
+            lines.append(String(localized: "Connected devices will disconnect until AnyRemote is back."))
         }
         let open = viewer.connections.values.reduce(0) { $0 + $1.openMirrors.count + $1.openDesktops.count }
         if open > 0 {
@@ -508,7 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let qualityItem = remoteMenu.addItem(withTitle: String(localized: "Video Quality"), action: nil, keyEquivalent: "")
         qualityItem.submenu = quality
         let rates = NSMenu(title: String(localized: "Frame Rate"))
-        for rate in FrameRate.supported {
+        for rate in FrameRate.manualChoices {
             let item = rates.addItem(withTitle: "\(rate) Hz", action: #selector(chooseFrameRate(_:)), keyEquivalent: "")
             item.representedObject = rate
         }

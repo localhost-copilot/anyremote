@@ -29,9 +29,13 @@ import Testing
     }
 
     @Test func frameRatesStayWithinWhatHostsSupport() {
-        #expect(FrameRate.clamped(30) == 60)
+        #expect(FrameRate.clamped(Int.min) == 30)
+        #expect(FrameRate.clamped(30) == 30)
+        #expect(FrameRate.clamped(38) == 45)
+        #expect(FrameRate.clamped(45) == 45)
+        #expect(FrameRate.clamped(75) == 60)
         #expect(FrameRate.clamped(120) == 120)
-        #expect(FrameRate.clamped(500) == FrameRate.supported.last)
+        #expect(FrameRate.clamped(Int.max) == 144)
         #expect(FrameRate.supported.contains(FrameRate.standard))
     }
 

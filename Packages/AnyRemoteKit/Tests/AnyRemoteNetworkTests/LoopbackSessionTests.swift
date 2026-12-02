@@ -8,10 +8,12 @@ import Testing
 
 /// End-to-end handshake and session admission over 127.0.0.1.
 @Suite(.serialized) struct LoopbackSessionTests {
-    private static func makeHost() throws -> (HostService, PairingCredential) {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent("anyremote-tests-\(UUID().uuidString)")
-        setenv("ANYREMOTE_HOME", home.path, 1)
-        let store = HostSettingsStore()
+    private static func scratch() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("anyremote-tests-\(UUID().uuidString)")
+    }
+
+    private static func makeHost(in home: URL) throws -> (HostService, PairingCredential) {
+        let store = HostSettingsStore(directory: home)
         let service = HostService(settings: store, options: .init(port: 0, advertise: false))
         try service.start()
         return (service, store.loopbackCredential)
@@ -28,7 +30,9 @@ import Testing
     }
 
     @Test func pairedViewerConnectsAndSyncsClock() async throws {
-        let (service, code) = try Self.makeHost()
+        let home = Self.scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (service, code) = try Self.makeHost(in: home)
         defer { service.stop() }
         let client = RemoteHostClient(endpoint: try await Self.endpoint(service), credential: code, viewerName: "test")
         let welcome = try await client.connect()
@@ -44,14 +48,30 @@ import Testing
         client.disconnect()
     }
 
+    @Test(arguments: [nil, 1, 4, 2, 0, -1] as [Int?])
+    func welcomeEchoesOnlyAnExplicitNormalizedDesktopStripCount(_ requested: Int?) async throws {
+        let home = Self.scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (service, code) = try Self.makeHost(in: home)
+        defer { service.stop() }
+        let client = RemoteHostClient(route: .network(try await Self.endpoint(service)), credential: code,
+                                      viewerName: "strip negotiation test",
+                                      videoCapabilities: .init(supportsHEVC444: false, supportsHEVCAlpha: false,
+                                                               maxDesktopStrips: requested))
+        defer { client.disconnect() }
+        let welcome = try await client.connect()
+        #expect(welcome.videoCapabilitiesHonored == true)
+        #expect(welcome.maxDesktopStrips == requested.map { $0 == 1 ? 1 : 4 })
+    }
+
     /// A viewer reaching the host through the embedded tailnet node: the
     /// control connection, the clock, the transfer connection and the
     /// keepalives all go through the node's sockets, and the host answers
     /// on the node's datagram port.
     @Test func viewerConnectsThroughTheTailnet() async throws {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent("anyremote-tests-\(UUID().uuidString)")
-        setenv("ANYREMOTE_HOME", home.path, 1)
-        let store = HostSettingsStore()
+        let home = Self.scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let store = HostSettingsStore(directory: home)
         let service = HostService(settings: store, options: .init(port: 0, advertise: false))
         let tailnet = FakeTailnet()
         service.setTailnet(tailnet)
@@ -77,7 +97,9 @@ import Testing
     /// A paired Mac found at a new address is recognized by its key, without
     /// a session: the host lists no viewer meanwhile.
     @Test func identityProbeRecognizesTheKeysMacOnly() async throws {
-        let (service, code) = try Self.makeHost()
+        let home = Self.scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (service, code) = try Self.makeHost(in: home)
         defer { service.stop() }
         let route = HostRoute.network(try await Self.endpoint(service))
         let id = await HostIdentityProbe.hostID(at: route, credential: code, viewerName: "probe")
@@ -88,7 +110,9 @@ import Testing
 
     /// The first way that answers wins, and an earlier one beats a later one.
     @Test func routeProbePrefersTheFirstThatAnswers() async throws {
-        let (service, _) = try Self.makeHost()
+        let home = Self.scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (service, _) = try Self.makeHost(in: home)
         defer { service.stop() }
         let host = HostRoute.network(try await Self.endpoint(service))
         let closed = HostRoute.network(.hostPort(host: "127.0.0.1", port: 9))
@@ -98,7 +122,9 @@ import Testing
     }
 
     @Test func wrongCodeIsRejected() async throws {
-        let (service, _) = try Self.makeHost()
+        let home = Self.scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (service, _) = try Self.makeHost(in: home)
         defer { service.stop() }
         let client = RemoteHostClient(endpoint: try await Self.endpoint(service),
                                       credential: .generate(), viewerName: "intruder")
@@ -106,7 +132,9 @@ import Testing
     }
 
     @Test func viewersShareUntilFull() async throws {
-        let (service, code) = try Self.makeHost()
+        let home = Self.scratch()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (service, code) = try Self.makeHost(in: home)
         defer { service.stop() }
         let endpoint = try await Self.endpoint(service)
         var clients: [RemoteHostClient] = []

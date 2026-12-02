@@ -110,12 +110,15 @@ final class StreamAudience: @unchecked Sendable {
 
 /// Queue-confined. The first viewer of the desktop sets its size across all
 /// encoded formats. Only one virtual display can stand in for the original.
-final class DisplaySource {
+final class DisplaySource: @unchecked Sendable {
     private struct Format { weak var stream: HostStream? }
 
     let displayID: CGDirectDisplayID
     var coordinator = DesktopModeCoordinator()
     var standIn: VirtualDisplay?
+    var layout: DesktopWindowLayout?
+    /// Snapshot, display reflow, and AX restore are serialized per display.
+    var layoutBusy = false
     private var formats: [UInt16: Format] = [:]
 
     init(displayID: CGDirectDisplayID) { self.displayID = displayID }
@@ -157,6 +160,9 @@ final class HostSession: @unchecked Sendable {
     private var videoCapabilities: VideoCapabilities?
     private var chroma: HEVCEncoder.ChromaFormat {
         videoCapabilities?.supportsHEVC444 == false ? .yuv420 : .yuv444
+    }
+    private var negotiatedDesktopStrips: Int? {
+        videoCapabilities?.maxDesktopStrips.map { $0 == 1 ? 1 : 4 }
     }
 
     private let datagramLock = NSLock()
@@ -266,6 +272,9 @@ final class HostSession: @unchecked Sendable {
     /// The viewer's transfer connection presents this to join the session.
     private var transferToken: Data?
     private var transfer: FileTransferChannel?
+    private var herdrChannels: [UUID: HerdrBridge] = [:]
+    private var openingHerdrChannels: [UUID: ControlConnection] = [:]
+    var herdrChannelCount: Int { herdrChannels.count }
     private var awaitingTransfer: [@Sendable (FileTransferChannel?) -> Void] = []
     private var clipboard: SharedClipboard.Peer?
     private lazy var dragBridge: HostDragBridge = {
@@ -304,6 +313,11 @@ final class HostSession: @unchecked Sendable {
                 // Not a viewer: another session's transfer connection.
                 ended = true
                 service?.attachTransfer(connection, from: self, toSession: sessionID, token: token)
+                return
+            }
+            if case let .herdrOpen(sessionID, token) = message {
+                ended = true
+                service?.attachHerdr(connection, from: self, toSession: sessionID, token: token)
                 return
             }
             guard case let .authenticate(viewerName, takeOver, screen, videoCapabilities) = message else {
@@ -488,6 +502,7 @@ final class HostSession: @unchecked Sendable {
             dragBridge.cancel()
             transfer?.close()
             transfer = nil
+            closeHerdrChannels()
             for body in awaitingTransfer { body(nil) }
             awaitingTransfer.removeAll()
             if injector.isPressed { injector.releaseAll(windowOrigin: .zero) }
@@ -512,8 +527,26 @@ final class HostSession: @unchecked Sendable {
     }
 
     private func sendWelcome() {
+        guard credentialID != nil, let service, service.settings.allowsTerminalsAndAgents else {
+            return sendWelcomeMessage()
+        }
+        let locate = service.locateHerdr
+        let queue = queue
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let command = locate()
+            queue.async { [weak self] in
+                guard let self, !self.ended else { return }
+                let available = command != nil && self.service?.settings.allowsTerminalsAndAgents == true
+                self.sendWelcomeMessage(herdrAvailable: available)
+            }
+        }
+    }
+
+    private func sendWelcomeMessage(herdrAvailable: Bool = false) {
         let service = service
         let honorsVideoCapabilities: Bool? = videoCapabilities == nil ? nil : true
+        let maxDesktopStrips = negotiatedDesktopStrips
+        let features = herdrAvailable ? ["herdr"] : nil
         Task { @MainActor in
             let displays = HostWindows.displays(virtualDisplayIDs: service?.virtualDisplayIDs ?? [])
             let missing = Self.missingPermissions()
@@ -522,7 +555,8 @@ final class HostSession: @unchecked Sendable {
                                       displays: displays, missingPermissions: missing, version: service?.versionInfo,
                                       tailnetAddresses: service?.tailnetAddresses,
                                       localAddresses: LocalAddresses.current(),
-                                      videoCapabilitiesHonored: honorsVideoCapabilities)
+                                      videoCapabilitiesHonored: honorsVideoCapabilities,
+                                      maxDesktopStrips: maxDesktopStrips, features: features)
             self.connection.send(.welcome(welcome))
         }
     }
@@ -823,31 +857,35 @@ final class HostSession: @unchecked Sendable {
     /// Streams a whole display (full desktop).
     private func openDisplay(_ displayID: CGDirectDisplayID) {
         guard !streams.values.contains(where: { $0.windowID == displayID && $0.description.role == .display }) else { return }
+        let stripCount = negotiatedDesktopStrips ?? Self.displayTiles
         let watchers = service?.sessions(except: self).compactMap { session in
             session.streams.values.first { $0.windowID == displayID && $0.displaySource != nil }
                 .map { (stream: $0, chroma: session.chroma) }
         } ?? []
-        // Share the encode with every viewer of its format. On M6, a second
+        // Share the encode with viewers of the same format and strip count. On M6, a second
         // 4K encode raised the RExt strip median from 6.3 to 9.4 ms while
         // sustaining 60 fps. That cost keeps full chroma for Mac viewers and
         // applies only while both formats are in use (see performance.md).
-        if let shared = watchers.first(where: { $0.chroma == chroma })?.stream,
+        if let shared = watchers.first(where: {
+            $0.chroma == chroma && ($0.stream.description.tileStreamIDs?.count ?? 1) == stripCount
+        })?.stream,
            let audience = shared.audience, let source = shared.displaySource {
             join(shared, audience: audience, source: source)
             return
         }
-        let source = watchers.first?.stream.displaySource ?? DisplaySource(displayID: displayID)
+        let source = service?.desktopSource(for: displayID) ?? DisplaySource(displayID: displayID)
         guard let geometry = Self.displayGeometry(source.captureDisplayID) else {
+            service?.forgetDesktopSource(source)
             connection.send(.streamEnded(streamID: 0, reason: "The display is no longer available."))
             return
         }
         let streamID = allocateStreamID()
         var tileStreamIDs: [UInt16]?
-        if Self.displayTiles > 1 {
+        if stripCount > 1 {
             var ids = [streamID]
             // Reserve each before allocating the next.
             tileOwners[streamID] = streamID
-            for _ in 1..<Self.displayTiles {
+            for _ in 1..<stripCount {
                 let id = allocateStreamID()
                 tileOwners[id] = streamID
                 ids.append(id)
@@ -909,6 +947,7 @@ final class HostSession: @unchecked Sendable {
         streams[streamID] = stream
         audience.add(self)
         source.addViewer(sessionID, to: stream, frameRate: frameRate)
+        applyDesktopEncodeRate(stream)
         audience.fitDatagrams(stream.sender)
         // This viewer's cap may be below what the others let the stream run at.
         stream.viewerBitRates[sessionID] = ViewerRateControl(bitRate: min(stream.bitRate, bitRateCeiling(for: .display)))
@@ -973,9 +1012,8 @@ final class HostSession: @unchecked Sendable {
     /// Shows the desktop at the viewer's window size: a HiDPI virtual display
     /// of that size takes the display's place (the display mirrors it, and it
     /// is the main display if the display was), and is resized as the viewer
-    /// window is. Like Screen Sharing's dynamic resolution, windows on the
-    /// host rearrange for the new size. Everything is undone when the stream
-    /// ends, the viewer turns it off, or this app quits.
+    /// window is. When the display returns to its original mode, restore
+    /// the windows that still have the frames left by the display changes.
     private func applyDesktopSize(streamID: UInt16, size requested: CGSize?) {
         guard let source = streams[streamID]?.displaySource else { return }
         source.coordinator.requestSize(requested, from: sessionID)
@@ -983,33 +1021,49 @@ final class HostSession: @unchecked Sendable {
     }
 
     private func applyDesktopSize(of source: DisplaySource) {
-        guard let mode = source.coordinator.desiredMode, let stream = source.stream(withID: mode.streamID) else { return }
+        guard !source.layoutBusy else { return }
+        if source.coordinator.shouldRestoreOriginal {
+            restoreDesktop(source)
+            return
+        }
+        guard let mode = source.coordinator.desiredMode, let requested = mode.size,
+              let stream = source.stream(withID: mode.streamID) else { return }
         // Viewing this same Mac, the viewer's window is on the display it would
         // resize: only displays made for testing take part.
         if Self.isLoopback, CGDisplayVendorNumber(source.displayID) != VirtualDisplay.vendorID { return }
-        guard let requested = mode.size else {
-            guard let standIn = source.standIn else { return }
-            source.standIn = nil
-            switchCaptures(of: source)
-            restore(display: source.displayID, from: standIn)
-            return
-        }
         let size = CGSize(
             width: (min(max(requested.width, Self.minimumDesktopSize.width), Self.maximumDesktopSize.width) / 2).rounded() * 2,
             height: (min(max(requested.height, Self.minimumDesktopSize.height), Self.maximumDesktopSize.height) / 2).rounded() * 2)
         let refreshRate = Double(mode.frameRate)
         if let standIn = source.standIn {
             guard standIn.pointSize != size || standIn.refreshRate != refreshRate else { return }
-            if !standIn.resize(to: size, refreshRate: refreshRate) {
+            source.layout?.beforeModeChange(DesktopWindowLayout.onScreenFrames())
+            if standIn.resize(to: size, refreshRate: refreshRate) {
+                settleDesktopLayout(source)
+            } else {
                 log.error("dynamic resolution: mode change to \(size.debugDescription, privacy: .public) at \(refreshRate) Hz failed")
             }
             return
         }
         // Already that size (and HiDPI): nothing to replace.
         let current = stream.description.frame.size
-        if abs(current.width - size.width) < 2, abs(current.height - size.height) < 2, stream.displayScale >= 2 { return }
+        if abs(current.width - size.width) < 2, abs(current.height - size.height) < 2, stream.displayScale >= 2 {
+            source.layout = nil
+            return
+        }
         // Another viewer's desktop already stands in for this display.
-        guard CGDisplayMirrorsDisplay(source.displayID) == kCGNullDirectDisplay else { return }
+        guard CGDisplayIsOnline(source.displayID) != 0,
+              CGDisplayMirrorsDisplay(source.displayID) == kCGNullDirectDisplay else {
+            source.layout = nil
+            return
+        }
+        let displayFrame = CGDisplayBounds(source.displayID)
+        guard var layout = source.layout, layout.displayFrame == displayFrame else {
+            captureDesktopLayout(source, displayFrame: displayFrame)
+            return
+        }
+        source.layout = nil
+        layout.beforeModeChange(DesktopWindowLayout.onScreenFrames())
         guard let standIn = VirtualDisplay(pointSize: size, maximumPointSize: Self.maximumDesktopSize,
                                            refreshRate: refreshRate, name: "AnyRemote Desktop",
                                            productID: 0x100 + source.displayID % 0xFF00) else { return }
@@ -1017,8 +1071,36 @@ final class HostSession: @unchecked Sendable {
             log.error("dynamic resolution: could not replace display \(source.displayID)")
             return
         }
+        source.layout = layout
         source.standIn = standIn
         switchCaptures(of: source)
+        settleDesktopLayout(source)
+    }
+
+    /// AX calls can wait for an unresponsive app. Other viewers can keep
+    /// using the host while the source's first resize waits for its snapshot.
+    private func captureDesktopLayout(_ source: DisplaySource, displayFrame: CGRect) {
+        source.layoutBusy = true
+        DispatchQueue.global(qos: .userInitiated).async { [self, source] in
+            let layout = DesktopWindowLayout.capture(on: displayFrame)
+            queue.async { [self, source] in
+                source.layout = layout
+                source.layoutBusy = false
+                applyDesktopSize(of: source)
+            }
+        }
+    }
+
+    /// macOS adjusts windows asynchronously after it accepts a display configuration.
+    private static let desktopReflow: DispatchTimeInterval = .milliseconds(350)
+
+    private func settleDesktopLayout(_ source: DisplaySource) {
+        source.layoutBusy = true
+        queue.asyncAfter(deadline: .now() + Self.desktopReflow) { [self, source] in
+            source.layout?.afterModeChange(DesktopWindowLayout.onScreenFrames())
+            source.layoutBusy = false
+            applyDesktopSize(of: source)
+        }
     }
 
     private func switchCaptures(of source: DisplaySource) {
@@ -1062,10 +1144,51 @@ final class HostSession: @unchecked Sendable {
         }
     }
 
-    private func restore(display: CGDirectDisplayID, from standIn: VirtualDisplay) {
-        standIn.release(source: display)
-        // Keep the stand-in alive until the capture has left it.
-        queue.asyncAfter(deadline: .now() + 1) { withExtendedLifetime(standIn) {} }
+    private func restoreDesktop(_ source: DisplaySource) {
+        guard let standIn = source.standIn else {
+            source.layout = nil
+            service?.forgetDesktopSource(source)
+            return
+        }
+        source.layoutBusy = true
+        source.layout?.beforeModeChange(DesktopWindowLayout.onScreenFrames())
+        source.standIn = nil
+        if !source.coordinator.isEmpty { switchCaptures(of: source) }
+        standIn.release(source: source.displayID)
+
+        // Unmirroring and removing the stand-in both reflow windows. Observe
+        // them separately so a move during the capture's one-second grace
+        // period still takes precedence over the saved frame.
+        let removal = DispatchTime.now() + .seconds(1)
+        queue.asyncAfter(deadline: .now() + Self.desktopReflow) { [self, source, standIn] in
+            source.layout?.afterModeChange(DesktopWindowLayout.onScreenFrames())
+            queue.asyncAfter(deadline: removal) { [self, source, standIn] in
+                source.layout?.beforeModeChange(DesktopWindowLayout.onScreenFrames())
+                withExtendedLifetime(standIn) {}
+                queue.asyncAfter(deadline: .now() + Self.desktopReflow) { [self, source] in
+                    finishDesktopRestore(source)
+                }
+            }
+        }
+    }
+
+    private func finishDesktopRestore(_ source: DisplaySource) {
+        let changes: [DesktopWindowLayout.Restore]
+        if let layout = source.layout, CGDisplayIsOnline(source.displayID) != 0,
+           CGDisplayMirrorsDisplay(source.displayID) == kCGNullDirectDisplay {
+            changes = layout.restorations(afterRelease: DesktopWindowLayout.onScreenFrames(),
+                                          displayFrame: CGDisplayBounds(source.displayID))
+        } else {
+            changes = []
+        }
+        source.layout = nil
+        DispatchQueue.global(qos: .userInitiated).async { [self, source] in
+            DesktopWindowLayout.restore(changes)
+            queue.async { [self, source] in
+                source.layoutBusy = false
+                applyDesktopSize(of: source)
+            }
+        }
     }
 
     private func startCursorMonitor() {
@@ -1220,16 +1343,15 @@ final class HostSession: @unchecked Sendable {
         tileOwners = tileOwners.filter { $0.value != streamID }
         let captureIsStarting = stream.displaySource?.coordinator.captureIsStarting(streamID) == true
         if let audience = stream.audience, let source = stream.displaySource {
-            let wasFormatLeader = audience.leader === self
             audience.remove(self)
             audience.fitDatagrams(stream.sender)
             source.removeViewer(sessionID)
             stream.viewerBitRates[sessionID] = nil
             applyDesktopSize(of: source)
-            if let leader = audience.leader {
+            if audience.leader != nil {
                 // Others still watch: only this viewer stops.
                 applyLowestBitRate(stream)
-                if wasFormatLeader { stream.sender.setFrameRate(leader.frameRate) }
+                applyDesktopEncodeRate(stream)
                 if notify { connection.send(.streamEnded(streamID: streamID, reason: reason)) }
                 streamsMayHaveEnded()
                 return
@@ -1264,10 +1386,6 @@ final class HostSession: @unchecked Sendable {
                     }
                 }
             }
-        }
-        if let source = stream.displaySource, source.coordinator.isEmpty, let standIn = source.standIn {
-            source.standIn = nil
-            restore(display: source.displayID, from: standIn)
         }
         // A pending startup or switch stops its own sender when it completes.
         if !captureIsStarting {
@@ -1416,11 +1534,21 @@ final class HostSession: @unchecked Sendable {
             if let source = stream.displaySource {
                 source.coordinator.requestFrameRate(rate, from: sessionID)
                 applyDesktopSize(of: source)
-                if stream.audience?.leader === self { stream.sender.setFrameRate(rate) }
+                applyDesktopEncodeRate(stream)
             } else {
                 stream.sender.setFrameRate(rate)
             }
         }
+    }
+
+    private func applyDesktopEncodeRate(_ stream: HostStream) {
+        guard let audience = stream.audience else { return }
+        let viewers = audience.sessions
+        guard let leader = viewers.first else { return }
+        // An inter-frame stream cannot be thinned for one viewer after encoding.
+        // A decoder cap applies to the shared encode; geometry still follows the desktop leader.
+        let decoderCap = viewers.map(\.frameRate).filter { $0 < FrameRate.standard }.min()
+        stream.sender.setFrameRate(min(leader.frameRate, decoderCap ?? leader.frameRate))
     }
 
     private func applyLowestBitRate(_ stream: HostStream) {
@@ -2207,6 +2335,68 @@ final class HostSession: @unchecked Sendable {
         case .child:
             return nil
         }
+    }
+
+    /// A second connection joins this viewer's session solely for herdr bytes.
+    func adoptHerdr(_ connection: ControlConnection, credentialID: String?, token: Data) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !ended, authenticated, let service, let credentialID, credentialID == self.credentialID,
+              let transferToken, token.count == 32, token == transferToken else {
+            connection.close(after: .herdrUnavailable(reason: .unavailable))
+            return
+        }
+        let settings = service.settings
+        guard settings.isEnabled, settings.allowsTerminalsAndAgents else {
+            connection.close(after: .herdrUnavailable(reason: .disabled))
+            return
+        }
+        guard herdrChannels.count + openingHerdrChannels.count < HerdrBridge.maximumChannels else {
+            connection.close(after: .herdrUnavailable(reason: .unavailable))
+            return
+        }
+        let id = UUID()
+        openingHerdrChannels[id] = connection
+        connection.onClose = { [weak self] _ in self?.openingHerdrChannels.removeValue(forKey: id) }
+        connection.onMessage = { [weak connection] _ in connection?.close() }
+        connection.onData = { [weak connection] _ in connection?.close() }
+        let locate = service.locateHerdr
+        let queue = queue
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let command = locate()
+            queue.async { [weak self] in self?.finishHerdrOpen(id, command: command) }
+        }
+    }
+
+    private func finishHerdrOpen(_ id: UUID, command: HerdrCommand?) {
+        guard let connection = openingHerdrChannels.removeValue(forKey: id), !ended, let service else { return }
+        let settings = service.settings
+        guard settings.isEnabled, settings.allowsTerminalsAndAgents else {
+            connection.close(after: .herdrUnavailable(reason: .disabled))
+            return
+        }
+        guard let command, command.isInstalled else {
+            connection.close(after: .herdrUnavailable(reason: .notInstalled))
+            return
+        }
+        guard let bridge = try? HerdrBridge(command: command, connection: connection, queue: queue, onClose: { [weak self] in
+            guard let self else { return }
+            self.herdrChannels.removeValue(forKey: id)
+            self.service?.herdrStatusChanged()
+        }) else {
+            connection.close(after: .herdrUnavailable(reason: .unavailable))
+            return
+        }
+        herdrChannels[id] = bridge
+        service.herdrStatusChanged()
+        bridge.start()
+    }
+
+    func closeHerdrChannels() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let opening = openingHerdrChannels.values
+        openingHerdrChannels.removeAll()
+        for connection in opening { connection.close() }
+        for bridge in Array(herdrChannels.values) { bridge.close() }
     }
 
     /// This session's transfer connection arrived (see `HostService.attachTransfer`).

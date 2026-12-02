@@ -94,9 +94,8 @@ public final class SocketStreamTransport: StreamTransport, @unchecked Sendable {
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
     private var openSources = 0
-    private var inbound = Data()
+    private var readResumed = false
     private var reachedEnd = false
-    private var readError: Error?
     private var pendingReceive: (maximumLength: Int, completion: @Sendable (Data?, Bool, Error?) -> Void)?
     private var outbound: [(data: Data, completion: @Sendable () -> Void)] = []
     private var outboundOffset = 0
@@ -153,7 +152,6 @@ public final class SocketStreamTransport: StreamTransport, @unchecked Sendable {
         source.setCancelHandler { [self] in sourceCancelled() }
         openSources += 1
         readSource = source
-        source.resume()
         stateHandler?(.ready)
         flush()
     }
@@ -169,46 +167,31 @@ public final class SocketStreamTransport: StreamTransport, @unchecked Sendable {
 
     // MARK: Reading
 
-    /// Drains what the socket has into `inbound`: the connection's reader
-    /// takes it within the same turn of the queue, so this never grows far.
+    /// Read only as much as the consumer requested. A consumer writing to
+    /// another transport can hold back the next read without buffering here.
     private func readAvailable() {
-        var buffer = [UInt8](repeating: 0, count: 65_536)
-        while !reachedEnd, readError == nil {
+        guard let (maximumLength, completion) = pendingReceive else { return }
+        var buffer = [UInt8](repeating: 0, count: min(maximumLength, 65_536))
+        while true {
             let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
-            if count > 0 {
-                inbound.append(buffer, count: count)
-            } else if count == 0 {
-                reachedEnd = true
-                readSource?.cancel()
-                readSource = nil
-            } else if errno == EAGAIN || errno == EINTR {
-                break
-            } else {
-                readError = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
+            if count < 0, errno == EINTR { continue }
+            if count < 0, errno == EAGAIN { return }
+            let error = count < 0 ? POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) : nil
+            pendingReceive = nil
+            readSource?.suspend()
+            readResumed = false
+            if count == 0 { reachedEnd = true }
+            completion(count > 0 ? Data(buffer.prefix(count)) : nil, reachedEnd, error)
+            return
         }
-        deliver()
     }
 
     public func receive(maximumLength: Int, completion: @escaping @Sendable (Data?, Bool, Error?) -> Void) {
+        if reachedEnd || cancelled { return completion(nil, true, nil) }
         pendingReceive = (maximumLength, completion)
-        deliver()
-    }
-
-    private func deliver() {
-        guard let (maximumLength, completion) = pendingReceive else { return }
-        if !inbound.isEmpty {
-            pendingReceive = nil
-            let count = min(maximumLength, inbound.count)
-            let data = inbound.prefix(count)
-            inbound.removeFirst(count)
-            completion(Data(data), false, nil)
-        } else if let readError {
-            pendingReceive = nil
-            completion(nil, false, readError)
-        } else if reachedEnd {
-            pendingReceive = nil
-            completion(nil, true, nil)
+        if !readResumed, let readSource {
+            readResumed = true
+            readSource.resume()
         }
     }
 
@@ -255,8 +238,6 @@ public final class SocketStreamTransport: StreamTransport, @unchecked Sendable {
 
     private func fail(_ error: Error) {
         guard !cancelled else { return }
-        readError = error
-        deliver()
         cancel()
         stateHandler?(.failed(error))
     }
@@ -269,7 +250,10 @@ public final class SocketStreamTransport: StreamTransport, @unchecked Sendable {
         completions.forEach { $0() }
         writeSource?.cancel()
         writeSource = nil
+        pendingReceive = nil
         readSource?.cancel()
+        if !readResumed { readSource?.resume() }
+        readResumed = false
         readSource = nil
         if openSources == 0, descriptor >= 0 {
             close(descriptor)

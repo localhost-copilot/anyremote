@@ -65,6 +65,7 @@ import Testing
         let pair = try Pair()
         defer { pair.close() }
         let source = try Self.scratch()
+        defer { try? FileManager.default.removeItem(at: source) }
         let folder = source.appendingPathComponent("Project", isDirectory: true)
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("sub"), withIntermediateDirectories: true)
         try Data("hello".utf8).write(to: folder.appendingPathComponent("sub/a.txt"))
@@ -78,7 +79,9 @@ import Testing
         }
         pair.viewer?.resolve = { _, itemID, reply in reply(itemID == 1 ? folder : nil) }
 
-        let destination = try Self.scratch().appendingPathComponent("Copied Project")
+        let receiving = try Self.scratch()
+        defer { try? FileManager.default.removeItem(at: receiving) }
+        let destination = receiving.appendingPathComponent("Copied Project")
         let result = await Self.fetch(pair.host!, itemID: 1, to: destination)
         let url = try result.get()
         #expect(url == destination)
@@ -95,11 +98,15 @@ import Testing
     @Test func fileGetsTheDestinationName() async throws {
         let pair = try Pair()
         defer { pair.close() }
-        let file = try Self.scratch().appendingPathComponent("photo.png")
+        let sending = try Self.scratch()
+        defer { try? FileManager.default.removeItem(at: sending) }
+        let file = sending.appendingPathComponent("photo.png")
         try Data([1, 2, 3]).write(to: file)
         // Both ways: here the viewer fetches from the host.
         pair.host?.resolve = { _, _, reply in reply(file) }
-        let destination = try Self.scratch().appendingPathComponent("photo 2.png")
+        let receiving = try Self.scratch()
+        defer { try? FileManager.default.removeItem(at: receiving) }
+        let destination = receiving.appendingPathComponent("photo 2.png")
         let url = try await Self.fetch(pair.viewer!, itemID: 5, to: destination).get()
         #expect(try Data(contentsOf: url) == Data([1, 2, 3]))
     }
@@ -108,20 +115,26 @@ import Testing
         let pair = try Pair()
         defer { pair.close() }
         pair.viewer?.resolve = { _, _, reply in reply(nil) }
-        let result = await Self.fetch(pair.host!, itemID: 9, to: try Self.scratch().appendingPathComponent("x"))
+        let receiving = try Self.scratch()
+        defer { try? FileManager.default.removeItem(at: receiving) }
+        let result = await Self.fetch(pair.host!, itemID: 9, to: receiving.appendingPathComponent("x"))
         #expect(throws: (any Error).self) { try result.get() }
     }
 
     @Test func cancelledFetchLeavesNothing() async throws {
         let pair = try Pair()
         defer { pair.close() }
-        let file = try Self.scratch().appendingPathComponent("large.bin")
+        let sending = try Self.scratch()
+        defer { try? FileManager.default.removeItem(at: sending) }
+        let file = sending.appendingPathComponent("large.bin")
         try Data(count: 64 << 20).write(to: file)
         // Resolved late, so the cancel lands first.
         pair.viewer?.resolve = { _, _, reply in
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { reply(file) }
         }
-        let destination = try Self.scratch().appendingPathComponent("large.bin")
+        let receiving = try Self.scratch()
+        defer { try? FileManager.default.removeItem(at: receiving) }
+        let destination = receiving.appendingPathComponent("large.bin")
         let result: Result<URL, Error> = await withCheckedContinuation { continuation in
             let fetch = pair.host!.fetch(dragID: 1, itemID: 1, to: destination) { continuation.resume(returning: $0) }
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { fetch.cancel() }

@@ -226,14 +226,15 @@ public struct ControlFrameParser: Sendable {
 
     public init() {}
 
-    public mutating func append(_ data: Data) throws -> [(ControlFrame.Kind, Data)] {
+    public mutating func append(_ data: Data, maximumLength: Int = ControlFrame.maximumLength) throws
+        -> [(ControlFrame.Kind, Data)] {
         buffer.append(data)
         var frames: [(ControlFrame.Kind, Data)] = []
         var offset = buffer.startIndex
         while buffer.endIndex - offset >= 4 {
             var reader = ByteReader(buffer[offset..<(offset + 4)])
             let length = Int(try reader.u32())
-            guard length >= 1, length <= ControlFrame.maximumLength else { throw WireError.oversized }
+            guard length >= 1, length <= maximumLength else { throw WireError.oversized }
             guard buffer.endIndex - offset - 4 >= length else { break }
             let kindByte = buffer[offset + 4]
             guard let kind = ControlFrame.Kind(rawValue: kindByte) else { throw WireError.unknownKind(kindByte) }

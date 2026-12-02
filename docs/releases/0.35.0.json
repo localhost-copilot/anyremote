@@ -1,0 +1,12 @@
+{
+  "en": [
+    "When a remote desktop closes and the Mac’s original resolution returns, windows that macOS moved or shrank go back where they were. Your own changes are kept.",
+    "The next AnyRemote for Android can show and use your Mac’s herdr terminals and coding agents. Turn on Allow Terminals and Agents in Settings to give paired devices access.",
+    "Android phones that struggle to decode four desktop strips can ask for one picture at a time and reduce the frame rate to 45 or 30 fps if needed."
+  ],
+  "zh-Hans": [
+    "关闭远程桌面、Mac 恢复原分辨率后，macOS 移动或缩小的窗口会恢复原状。你手动做的更改会保留。",
+    "下一版 AnyRemote 安卓版可以查看和使用 Mac 的 herdr 终端与编程智能体。在设置中打开「允许访问终端与智能体」，即可让已配对设备访问。",
+    "无法流畅解码四条桌面画面的安卓手机可以请求一张完整画面，并在需要时把帧率降到每秒 45 或 30 帧。"
+  ]
+}
