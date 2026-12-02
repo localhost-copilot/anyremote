@@ -75,8 +75,10 @@ final class TiledEncoder: @unchecked Sendable {
         perStrip.averageBitRate = configuration.averageBitRate / streamIDs.count
         // Admit a whole host frame at once. Its strips must share one cadence.
         perStrip.expectedFrameRate = max(FrameRate.standard, perStrip.expectedFrameRate)
+        let link = KeyframeLink()
         strips = streamIDs.map { streamID in
-            Strip(streamID: streamID, encoder: HEVCEncoder(configuration: perStrip) { output(streamID, $0) })
+            Strip(streamID: streamID, encoder: HEVCEncoder(configuration: perStrip, link: link,
+                                                           linkShare: streamIDs.count) { output(streamID, $0) })
         }
     }
 
@@ -128,14 +130,18 @@ final class TiledEncoder: @unchecked Sendable {
         if waiting != nil {
             encodeWaiting()
         } else if failed {
-            // Resend the failed strips even if nothing changes; paused so an
-            // encoder that keeps failing doesn't spin.
-            queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
-                guard let self, self.outstanding == 0, self.waiting == nil, var frame = self.lastFrame else { return }
-                frame.dirtyRects = []
-                self.waiting = frame
-                self.encodeWaiting()
-            }
+            retrySoon()
+        }
+    }
+
+    /// Queue-confined. Sends the strips that need a refresh even if nothing
+    /// changes; paused so an encoder (or copy) that keeps failing doesn't spin.
+    private func retrySoon() {
+        queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+            guard let self, self.outstanding == 0, self.waiting == nil, var frame = self.lastFrame else { return }
+            frame.dirtyRects = []
+            self.waiting = frame
+            self.encodeWaiting()
         }
     }
 
@@ -211,9 +217,17 @@ final class TiledEncoder: @unchecked Sendable {
             if changed { selected.append(index) }
         }
         guard !selected.isEmpty else { return }
+        // A strip that can't go out with this frame goes with a later one.
+        // Sending the rest without it showed them next to its old picture (a
+        // tear), and its change was forgotten: it stayed stale until it
+        // changed again.
+        let postpone = { [self] in
+            for index in selected { strips[index].needsRefresh = true }
+            retrySoon()
+        }
 
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
-              let blit = commandBuffer.makeBlitCommandEncoder() else { return }
+              let blit = commandBuffer.makeBlitCommandEncoder() else { return postpone() }
         var retained: [CVMetalTexture] = []
         var parts: [(index: Int, buffer: CVPixelBuffer)] = []
         for index in selected {
@@ -238,9 +252,9 @@ final class TiledEncoder: @unchecked Sendable {
             if copied { parts.append((index, buffer)) }
         }
         blit.endEncoding()
+        guard parts.count == selected.count else { return postpone() }
         let canvasHeight = UInt16(frameHeight)
         let sentMask = parts.reduce(UInt8(0)) { $0 | UInt8(1 << $1.index) }
-        guard sentMask != 0 else { return }
         let batch = StripBatch(textures: retained, strips: parts.map { part in
             (strips[part.index].encoder, part.buffer,
              EncodedVideoFrame.Tile(index: UInt8(part.index), mask: sentMask,

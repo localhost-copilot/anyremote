@@ -223,9 +223,31 @@ public final class DisplayCaptureSession: NSObject, FrameCapturing, SCStreamOutp
             pointSize: CGSize(width: CGFloat(configuredPixelSize.width) / scale,
                               height: CGFloat(configuredPixelSize.height) / scale),
             scale: scale,
-            dirtyRects: ((attachments[.dirtyRects] as? [NSDictionary]) ?? [])
-                .compactMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
+            dirtyRects: Self.dirtyRects(attachments[.dirtyRects])
         ))
+    }
+
+    /// The changed rects (pixels) of a frame, or nil when they aren't known,
+    /// which sends every strip: treating missing or unreadable rects as
+    /// "nothing changed" left a strip stale until it changed again. macOS
+    /// attaches dictionaries, though the header documents `NSValue`s.
+    static func dirtyRects(_ attachment: Any?) -> [CGRect]? {
+        guard let items = attachment as? [Any] else { return nil }
+        let rectType = NSValue(rect: .zero).objCType
+        var rects: [CGRect] = []
+        rects.reserveCapacity(items.count)
+        for item in items {
+            if let dictionary = item as? NSDictionary,
+               let rect = CGRect(dictionaryRepresentation: dictionary as CFDictionary) {
+                rects.append(rect)
+            } else if let value = item as? NSValue, !(item is NSNumber),
+                      strcmp(value.objCType, rectType) == 0 {
+                rects.append(value.rectValue)
+            } else {
+                return nil
+            }
+        }
+        return rects
     }
 
     // MARK: SCStreamDelegate

@@ -536,7 +536,10 @@ AnyRemote Microphone ← feed ← jitter buffer ←── UDP ── AAC-ELD ←
   learns the viewer's address from it (NAT-safe). Fragments are dropped,
   never retransmitted; the reassembler keeps only the newest frame, and an
   abandoned frame triggers a rate-limited keyframe request for that stream
-  (for a desktop, that strip).
+  (for a desktop, that strip), asked again every 100 ms while it's awaited.
+  A stream's last frame before a pause goes again 60 ms later (whole when
+  small, otherwise its last fragment), so a lost one is repaired or noticed
+  although nothing follows it.
 - **Decoder capabilities** — an optional `authenticate.videoCapabilities`
   contains `supportsHEVC444` and `supportsHEVCAlpha`. When the first is
   false, the host sends opaque windows and desktops as 8-bit HEVC Main
@@ -865,7 +868,7 @@ open AnyRemote.xcodeproj            # or build from the command line:
 xcodebuild -project AnyRemote.xcodeproj -scheme AnyRemote -configuration Debug \
     -derivedDataPath build CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
 
-swift test --package-path Packages/AnyRemoteKit     # 198 tests, including opt-in cases
+swift test --package-path Packages/AnyRemoteKit     # 207 tests, including opt-in cases
 ANYREMOTE_TEST_HERDR=1 swift test --package-path Packages/AnyRemoteKit --filter HerdrBridgeTests
 swift build -c release --package-path Packages/AnyRemoteKit --product anyremote-bench
 Packages/AnyRemoteKit/.build/release/anyremote-bench --network --synthetic 940x700 --seconds 6

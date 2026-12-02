@@ -369,8 +369,9 @@ final class HostSession: @unchecked Sendable {
             streams[tileOwners[streamID] ?? streamID]?.sender.requestRecoveryKeyframe(streamID: streamID)
         case let .receiverReport(streamID, received, dropped, queuing):
             if let owner = tileOwners[streamID] {
-                // Strips: the first one's reports pace the stream; loss or a queue in any backs it off.
-                adaptBitRate(streamID: owner, received: 0, dropped: dropped, queuingMilliseconds: queuing)
+                // Strips: every strip's report goes to the stream's one rate,
+                // which takes each second's reports as one round.
+                adaptBitRate(streamID: owner, received: received, dropped: dropped, queuingMilliseconds: queuing)
             } else {
                 adaptBitRate(streamID: streamID, received: received, dropped: dropped, queuingMilliseconds: queuing)
             }

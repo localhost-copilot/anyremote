@@ -92,6 +92,14 @@ public final class HEVCEncoder: @unchecked Sendable {
     private var recoveryAllowedNanos: UInt64 = 0
     private var recoveryGranted = false
     static let minimumRecoverySpacing: UInt64 = 250_000_000
+    /// Encoders whose output shares the link with this one's (the strips of a
+    /// desktop): the link carries this one's keyframe at all their rates
+    /// together. Timing the spacing at one strip's share held a strip's
+    /// recovery back four times too long, seconds on a slow link.
+    private let linkShare: Int
+    /// The recovery keyframes of every encoder on the link, so those of
+    /// several strips together don't overflow it.
+    private let keyframeLink: KeyframeLink
 
     // Queue-confined.
     private var session: VTCompressionSession?
@@ -120,8 +128,18 @@ public final class HEVCEncoder: @unchecked Sendable {
     static let hangAfter: TimeInterval = 1
     static let softwareRetryAfter: UInt64 = 30_000_000_000
 
-    public init(configuration: Configuration = .init(), output: @escaping @Sendable (Output) -> Void) {
+    public convenience init(configuration: Configuration = .init(), output: @escaping @Sendable (Output) -> Void) {
+        self.init(configuration: configuration, link: KeyframeLink(), linkShare: 1, output: output)
+    }
+
+    /// - Parameters:
+    ///   - link: shared by the encoders whose output crosses the same link.
+    ///   - linkShare: how many of them there are, each at this one's rate.
+    init(configuration: Configuration, link: KeyframeLink, linkShare: Int,
+         output: @escaping @Sendable (Output) -> Void) {
         self.configuration = configuration
+        self.keyframeLink = link
+        self.linkShare = max(1, linkShare)
         self.averageBitRate = configuration.averageBitRate
         self.cadence = EncodeCadence(frameRate: configuration.expectedFrameRate)
         self.output = output
@@ -156,8 +174,9 @@ public final class HEVCEncoder: @unchecked Sendable {
     /// overflowed the queue by itself, which lost more and asked for more: at
     /// a 6 Mbps floor through 15 Mbit/s, 4–9 keyframes and ~60 lost frames a
     /// second, ~540 ms behind, for as long as the link stayed narrow. So the
-    /// next one waits for twice the time the last one a viewer asked for takes to cross at the
-    /// current rate (at least `minimumRecoverySpacing`); the viewer asks
+    /// next one waits until the link has carried the ones viewers asked for
+    /// (`KeyframeLink`), and at least `minimumRecoverySpacing` after this
+    /// encoder's last; the viewer asks
     /// again every 100 ms while it waits, so a lost one is replaced soon after.
     /// Returns whether a keyframe is now due.
     @discardableResult
@@ -166,7 +185,7 @@ public final class HEVCEncoder: @unchecked Sendable {
         defer { keyframeLock.unlock() }
         if keyframeRequested { return true }
         let now = HostClock.nowNanos()
-        guard now >= recoveryAllowedNanos else { return false }
+        guard now >= recoveryAllowedNanos, keyframeLink.allows(now: now) else { return false }
         keyframeRequested = true
         recoveryGranted = true
         // Until the keyframe is out and its size known.
@@ -284,7 +303,8 @@ public final class HEVCEncoder: @unchecked Sendable {
         }
         guard let session else { finished?(false); return }
 
-        let properties: CFDictionary? = takeKeyframeRequest()
+        let forcesKeyframe = takeKeyframeRequest()
+        let properties: CFDictionary? = forcesKeyframe
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
             : nil
         let scale = UInt8(clamping: Int(captured.scale.rounded()))
@@ -321,8 +341,13 @@ public final class HEVCEncoder: @unchecked Sendable {
                     self.requestKeyframe()
                     return self.completeInFlight(sent: false)
                 }
-                // A nil buffer with noErr is an encoder-side drop; references stay valid.
-                guard let sampleBuffer = box.buffer else { return self.completeInFlight(sent: false) }
+                // A nil buffer with noErr is an encoder-side drop; references
+                // stay valid. A dropped keyframe is still owed, or the frame
+                // sent again in its place would be one the viewer can't decode.
+                guard let sampleBuffer = box.buffer else {
+                    if forcesKeyframe { self.requestKeyframe() }
+                    return self.completeInFlight(sent: false)
+                }
                 let sent = self.emit(sampleBuffer, captured: captured, width: width, height: height,
                                      scale: scale, submittedTime: submittedTime, encodedTime: encodedTime)
                 self.completeInFlight(sent: sent)
@@ -428,10 +453,13 @@ public final class HEVCEncoder: @unchecked Sendable {
 
         let length = CMBlockBufferGetDataLength(dataBuffer)
         if isKeyframe {
-            let crossing = UInt64(Double(length * 8) / Double(max(averageBitRate, 1)) * 1e9)
+            let linkRate = Double(max(averageBitRate, 1)) * Double(linkShare)
+            let crossing = UInt64(Double(length * 8) / linkRate * 1e9)
             keyframeLock.lock()
             if recoveryGranted, !keyframeRequested {
-                recoveryAllowedNanos = HostClock.nowNanos() + max(Self.minimumRecoverySpacing, 2 * crossing)
+                let now = HostClock.nowNanos()
+                recoveryAllowedNanos = now + Self.minimumRecoverySpacing
+                keyframeLink.sent(crossing: crossing, now: now)
                 recoveryGranted = false
             }
             keyframeLock.unlock()
@@ -497,4 +525,30 @@ public final class HEVCEncoder: @unchecked Sendable {
 
 private struct SampleBufferBox: @unchecked Sendable {
     let buffer: CMSampleBuffer?
+}
+
+/// When the link a stream crosses (shared by a desktop's strips) is ready
+/// for another keyframe a viewer asks for: once it has carried those sent so
+/// far, at the stream's rate. So those keyframes take at most the stream's
+/// rate again, however many strips lose at once (a link with twice the
+/// floor rate still carries both), while one strip, whose keyframe is a
+/// quarter of the picture, recovers sooner than a whole picture would.
+///
+/// Measured on a loopback desktop with random loss (docs/performance.md):
+/// waiting twice the crossing time, as one picture did before, left strips
+/// stale for seconds at 0.5% loss, since every moving strip then loses a
+/// frame several times a second; spacing each strip on its own let the four
+/// together send keyframes faster than the link carries.
+final class KeyframeLink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var busyUntil: UInt64 = 0
+
+    func allows(now: UInt64) -> Bool {
+        lock.withLock { now >= busyUntil }
+    }
+
+    /// A keyframe a viewer asked for went out; it takes `crossing` to cross.
+    func sent(crossing: UInt64, now: UInt64) {
+        lock.withLock { busyUntil = max(now, busyUntil) + crossing }
+    }
 }

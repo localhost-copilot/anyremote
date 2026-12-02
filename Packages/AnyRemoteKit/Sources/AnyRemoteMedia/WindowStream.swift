@@ -23,6 +23,7 @@ public final class WindowStreamSender: @unchecked Sendable {
     /// Frames a second captured at most. Owner's queue, like `capture`.
     private var frameRate: Int
     private let datagramLimit: DatagramSizeLimit
+    private let trailingResend: TrailingFrameResend
 
     /// The largest datagram frames are split into: what the path to the
     /// viewer carries unfragmented (for a shared display, the narrowest
@@ -99,6 +100,8 @@ public final class WindowStreamSender: @unchecked Sendable {
         self.frameRate = configuration.expectedFrameRate
         let datagramLimit = DatagramSizeLimit(maximumDatagramSize)
         self.datagramLimit = datagramLimit
+        let trailingResend = TrailingFrameResend(send: send)
+        self.trailingResend = trailingResend
         let emit: @Sendable (UInt16, HEVCEncoder.Output) -> Void = { streamID, output in
             stats.record(.capture, from: output.deliveredTimeNanos, to: output.capturedTimeNanos)
             stats.record(.encodeWait, from: output.deliveredTimeNanos, to: output.submittedTimeNanos)
@@ -109,9 +112,11 @@ public final class WindowStreamSender: @unchecked Sendable {
                 stats.recordFrame(bytes: bytes.count, keyframe: frame.isKeyframe, width: Int(frame.pixelWidth),
                                   height: Int(frame.tile?.canvasHeight ?? frame.pixelHeight),
                                   countsFrame: frame.tile?.isFirstOfFrame ?? true)
-                send(try VideoFragmenter.fragment(bytes, streamID: streamID,
-                                                  frameSequence: frame.sequence,
-                                                  maximumDatagramSize: datagramLimit.value))
+                let datagrams = try VideoFragmenter.fragment(bytes, streamID: streamID,
+                                                             frameSequence: frame.sequence,
+                                                             maximumDatagramSize: datagramLimit.value)
+                send(datagrams)
+                trailingResend.sent(datagrams, streamID: streamID)
             } catch {
                 log.error("frame framing failed: \(String(describing: error), privacy: .public)")
             }
@@ -143,6 +148,7 @@ public final class WindowStreamSender: @unchecked Sendable {
 
     public func stop() async {
         await capture.stop()
+        trailingResend.cancel()
         switch encoding {
         case let .whole(encoder): encoder.invalidate()
         case let .strips(tiled): tiled.invalidate()
@@ -260,6 +266,22 @@ public final class WindowStreamReceiver: @unchecked Sendable {
     private var gate = KeyframeGate()
     private var lastKeyframeRequestNanos: UInt64 = 0
     private static let keyframeRequestInterval: UInt64 = 100_000_000
+    /// While a keyframe is awaited (or a frame is part-received), the request
+    /// goes again on a timer, not only when more of the stream arrives: the
+    /// host sends nothing while a picture doesn't change, so a strip that
+    /// lost its last update, or whose request the host turned down while its
+    /// last keyframe might still be on its way, stayed stale until it changed.
+    private var checkScheduled = false
+    private var closed = false
+    private static let checkInterval: DispatchTimeInterval = .milliseconds(100)
+    /// After this many requests in a row, ask once a second (a stream the
+    /// host has nothing to send for, like a strip of a picture too small for it).
+    private static let quickRequests = 20
+    private static let slowRequestInterval: UInt64 = 1_000_000_000
+    /// A part-received frame with no datagram of the stream for this long
+    /// lost the rest (the host sends a pausing stream's last frame again,
+    /// `TrailingFrameResend`). Kept: it still completes if the rest comes.
+    private static let partialQuietTime: UInt64 = 300_000_000
 
     /// Under `lock`: the report, so the client's queue takes it without
     /// waiting for this queue (a stuck receive queue stalled the client's
@@ -312,6 +334,9 @@ public final class WindowStreamReceiver: @unchecked Sendable {
         monitor = StallMonitor(name: "stream \(streamID)") { [weak self] in
             self?.stallDescription(decodedAt: decodedAt.value)
         }
+        // The first keyframe (asked for on attach, now) may be lost too.
+        lastKeyframeRequestNanos = HostClock.nowNanos()
+        queue.async { [self] in scheduleCheckIfNeeded() }
     }
 
     public func receive(_ datagrams: [Data]) {
@@ -326,12 +351,44 @@ public final class WindowStreamReceiver: @unchecked Sendable {
             lock.lock()
             progress.busySince = nil
             lock.unlock()
+            scheduleCheckIfNeeded()
         }
     }
 
     public func close() {
         monitor?.cancel()
-        queue.sync { decoder.invalidate() }
+        queue.sync {
+            closed = true
+            decoder.invalidate()
+        }
+    }
+
+    /// Queue-confined.
+    private func scheduleCheckIfNeeded() {
+        guard !closed, !checkScheduled, gate.awaitingKeyframe || reassembler.pendingFrameCount > 0 else { return }
+        checkScheduled = true
+        queue.asyncAfter(deadline: .now() + Self.checkInterval) { [weak self] in self?.check() }
+    }
+
+    /// Queue-confined. Asks for a keyframe again if one is still awaited, or
+    /// if a part-received frame has gone quiet.
+    private func check() {
+        checkScheduled = false
+        guard !closed else { return }
+        let now = HostClock.nowNanos()
+        lock.lock()
+        let lastDatagram = progress.lastDatagram
+        let requests = progress.keyframeRequests
+        lock.unlock()
+        // A frame still arriving may be the keyframe: no request over it.
+        let pending = reassembler.pendingFrameCount > 0
+        let quiet = pending && now - min(now, lastDatagram) >= Self.partialQuietTime
+        if (gate.awaitingKeyframe && !pending) || quiet {
+            // A timer fires a little late or early; 10 ms either way is on time.
+            let interval = requests < Self.quickRequests ? Self.keyframeRequestInterval : Self.slowRequestInterval
+            requestKeyframeIfDue(interval: interval - 10_000_000)
+        }
+        scheduleCheckIfNeeded()
     }
 
     /// Counts since the previous call. Doesn't wait for the receive queue.
@@ -412,6 +469,7 @@ public final class WindowStreamReceiver: @unchecked Sendable {
             }
             lock.lock()
             progress.awaitingKeyframeSince = nil
+            if frame.isKeyframe { progress.keyframeRequests = 0 }
             progress.submittingSince = HostClock.nowNanos()
             lock.unlock()
             let submitted = decoder.decode(frame, receivedTimeNanos: received)
@@ -433,11 +491,12 @@ public final class WindowStreamReceiver: @unchecked Sendable {
             lock.unlock()
         }
         requestKeyframeIfDue()
+        scheduleCheckIfNeeded()
     }
 
-    private func requestKeyframeIfDue() {
+    private func requestKeyframeIfDue(interval: UInt64 = keyframeRequestInterval) {
         let now = HostClock.nowNanos()
-        guard now - lastKeyframeRequestNanos >= Self.keyframeRequestInterval else { return }
+        guard now - lastKeyframeRequestNanos >= interval else { return }
         lastKeyframeRequestNanos = now
         lock.lock()
         progress.keyframeRequests += 1

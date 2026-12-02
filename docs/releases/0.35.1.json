@@ -1,0 +1,10 @@
+{
+  "en": [
+    "A band of the full desktop no longer stays frozen after a lost packet: strips that lose a frame recover on their own, much sooner.",
+    "The picture stays sharper on a lossy network: one lost packet no longer cuts the video bit rate four times."
+  ],
+  "zh-Hans": [
+    "丢包后，完整桌面不再有一片画面停住不动：丢失画面的那一条会自行恢复，而且快得多。",
+    "网络丢包时画面更清晰：一次丢包不再让视频码率连降四次。"
+  ]
+}

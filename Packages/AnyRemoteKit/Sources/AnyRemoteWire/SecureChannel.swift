@@ -158,9 +158,14 @@ public struct DatagramOpener: Sendable {
     }
 }
 
-/// 1024-entry anti-replay window (RFC 6479 style, simplified).
+/// 4096-entry anti-replay window (RFC 6479 style, simplified). Every
+/// stream's encoder queue seals and sends at once under one counter, so a
+/// datagram held up in one (a send backing off on a full socket buffer) can
+/// arrive after a thousand of the others' while a desktop's four strips send
+/// keyframes. At 1024 such a datagram could be taken for a replay, and its
+/// frame lost.
 public struct ReplayWindow: Sendable {
-    public static let size: UInt64 = 1024
+    public static let size: UInt64 = 4096
     private var highest: UInt64?
     private var seen = [UInt64](repeating: 0, count: Int(size / 64))
 

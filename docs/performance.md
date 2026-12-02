@@ -324,7 +324,8 @@ queuing-delay signal, one run each:
   again, the same target carried ~5 Mbps with no loss and receive p50 9 ms
   at once.
 - With them spaced (`HEVCEncoder.requestRecoveryKeyframe`: twice the last
-  one's crossing time at the current rate, at least 250 ms), the same run
+  one's crossing time at the current rate, at least 250 ms; now once, over
+  all strips' keyframes, see "A strip stuck after loss"), the same run
   recovers 4 s after the pipe narrows: 4 keyframes in all, then no loss,
   receive p50 12–15 ms, and the target climbs back from 6 to 11 Mbps
   inside the 15 Mbit/s pipe. Interleaved with a host from before (one run
@@ -333,3 +334,47 @@ queuing-delay signal, one run each:
 - The queuing-delay signal is for slower onsets (deep Wi‑Fi or router
   buffers that fill over seconds); in these runs every congested report
   also had loss, so it never cut on its own.
+
+## A strip stuck after loss (M6, macOS 27, network loopback, simulated loss)
+
+A desktop strip sometimes stopped moving for a second or more while the
+others went on. The host sends a strip only when it changes, and the viewer
+learned of a loss only from the next frame of the same strip; a keyframe a
+viewer asked for during the host's spacing was ignored, and asked for again
+only when more of that strip arrived. So a strip that lost its last update,
+or whose request was turned down, stayed stale until it next changed, and
+the spacing, timed at one strip's quarter of the rate, ran four times long.
+
+Measured: the desktop with a window that changes for 300 ms in every
+second, `ANYREMOTE_DROP` on the viewer, 30 s runs interleaved with the
+build before. For every strip frame the host sent, the time until the
+viewer had decoded that strip at that capture time or newer (a temporary
+trace; the tail is a strip left stale):
+
+| Loss | Build | p95 | p99 | max | > 1 s |
+|---|---|---|---|---|---|
+| 0.1% | before | 27 ms | 1019 ms | 1556 ms | 64 frames |
+| 0.1% | after | 1.2 ms | 33 ms | 390 ms | 0 |
+| 0.5% | before | 2115 ms | 2908 ms | 3546 ms | 710 |
+| 0.5% | after | 307 ms | 760 ms | 1028 ms | 3 |
+| none | before | 1.2 ms | 1.3 ms | 2.2 ms | 0 |
+| none | after | 1.2 ms | 1.4 ms | 2.9 ms | 0 |
+
+Capture → shown without loss was unchanged (p50 27.5 / 27.9 ms), and fewer
+host frames were shown without all their strips (0.1%: 264 → 168).
+
+- The keyframe spacing decides most of it. Interleaved variants at 0.1% /
+  0.5% loss (p99): twice the crossing time over all strips' keyframes
+  32 / 2100 ms; each strip on its own at the stream's rate 463 / 995 ms,
+  and its four strips together may send keyframes at twice the link's
+  rate; once the crossing time over all strips' keyframes (`KeyframeLink`)
+  12 / 962 ms. At 0.5% random loss every moving strip loses a frame
+  several times a second, more recovery than any spacing that keeps
+  keyframes within the link carries; only resending lost fragments (a
+  protocol change) would do better there.
+- One picture (a window) now waits once its keyframe's crossing time
+  rather than twice: keyframes take at most the stream's rate again, which
+  the 15 Mbit/s pipe above still carries at the 6 Mbps floor. Not
+  re-measured through dummynet.
+- The loss cut of the bit rate now applies once per round of reports: one
+  loss seen by four strips cut it to a third at once.

@@ -39,6 +39,33 @@ import Testing
         #expect(rate.bitRate == 16_875_000)
     }
 
+    /// A desktop's four strips report each second: one loss they all saw
+    /// cuts once, and a round counts as clean once, whichever strips saw frames.
+    @Test func stripsReportInRounds() {
+        var rate = ViewerRateControl(bitRate: 40_000_000)
+        for strip in 0..<4 {
+            rate.report(received: 60, dropped: 1, queuingMilliseconds: 0, floor: floor, ceiling: ceiling,
+                        now: UInt64(strip) * 1000)
+        }
+        #expect(rate.bitRate == 30_000_000)
+        // The first strip doesn't change; the others do. Four clean rounds raise once.
+        for round in 1...4 {
+            for strip in 0..<4 {
+                rate.report(received: strip == 0 ? 0 : 60, dropped: 0, queuingMilliseconds: 0, floor: floor,
+                            ceiling: ceiling, now: UInt64(round) * second + UInt64(strip) * 1000)
+            }
+        }
+        #expect(rate.bitRate == 33_000_000)
+        // Trouble in a round keeps the round from counting as clean.
+        for round in 5...8 {
+            rate.report(received: 60, dropped: 0, queuingMilliseconds: 15, floor: floor, ceiling: ceiling,
+                        now: UInt64(round) * second)
+            rate.report(received: 60, dropped: 0, queuingMilliseconds: 0, floor: floor, ceiling: ceiling,
+                        now: UInt64(round) * second + 1000)
+        }
+        #expect(rate.bitRate == 33_000_000)
+    }
+
     @Test func someQueuingHoldsTheRate() {
         var rate = ViewerRateControl(bitRate: 40_000_000)
         for index in 0..<8 {
