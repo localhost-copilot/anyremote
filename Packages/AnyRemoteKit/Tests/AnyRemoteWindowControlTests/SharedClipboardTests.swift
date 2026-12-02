@@ -42,7 +42,7 @@ import Testing
     /// `rightPrefetch`: what the right side fetches of a copy before writing it.
     private func connect(_ left: SharedClipboard, _ right: SharedClipboard, leftSendsCurrent: Bool = false,
                          rightPrefetch: SharedClipboard.Prefetch = .internet,
-                         rightFetchHangs: Bool = false) -> Link {
+                         rightFetchHangs: Bool = false) async -> Link {
         let link = Link()
         link.right = right.join(sendingCurrent: false, prefetch: rightPrefetch,
                                 send: { [link] in link.carry($0, to: link.left) },
@@ -53,18 +53,41 @@ import Testing
         link.left = left.join(sendingCurrent: leftSendsCurrent, prefetch: .internet,
                               send: { [link] in link.carry($0, to: link.right) },
                               fetch: { [link] in link.fetch(from: link.right, $0, $1, $2, $3) })
-        left.waitUntilIdle()
+        await offMain { left.waitUntilIdle() }
         return link
     }
 
-    /// Waits for `condition`, which reads pasteboards on the main thread as AppKit does.
-    /// Waits up to `seconds` (polling every 10 ms) for `condition`.
-    private func eventually(seconds: Double = 2, _ condition: () -> Bool) async -> Bool {
+    /// Waits for the clipboard's queue off the main thread. A pasteboard
+    /// written here (by AppKit, as the tests do) may hand over its data
+    /// only when it's read, answering on the main thread; a queue reading
+    /// it while the main thread waited for that queue got nothing after a
+    /// timeout, so a copy was missed now and then on a loaded machine.
+    private func offMain(_ work: @escaping @Sendable () -> Void) async {
+        await Task.detached(operation: work).value
+    }
+
+    private func poll(_ clipboard: SharedClipboard) async {
+        await offMain { clipboard.pollNow() }
+    }
+
+    /// Waits up to `seconds` (polling every 10 ms) for `condition`, which
+    /// reads pasteboards off the main thread, leaving it free to hand over
+    /// data written here (see `offMain`).
+    private func eventually(seconds: Double = 2, _ condition: @escaping () -> Bool) async -> Bool {
+        let check = UncheckedCondition(condition)
+        let holds = { await Task.detached { check.condition() }.value }
         for _ in 0..<Int(seconds * 100) {
-            if condition() { return true }
+            if await holds() { return true }
             try? await Task.sleep(for: .milliseconds(10))
         }
-        return condition()
+        return await holds()
+    }
+
+    /// Pasteboard reads for another thread: NSPasteboard isn't Sendable, but
+    /// reading one from any thread is safe.
+    private struct UncheckedCondition: @unchecked Sendable {
+        let condition: () -> Bool
+        init(_ condition: @escaping () -> Bool) { self.condition = condition }
     }
 
     private func image(side: Int) throws -> Data {
@@ -77,10 +100,10 @@ import Testing
     @Test func textArrivesInline() async {
         let here = pasteboard(), there = pasteboard()
         let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
-        let link = connect(local, remote)
+        let link = await connect(local, remote)
         here.clearContents()
         here.setString("hello from here", forType: .string)
-        local.pollNow()
+        await poll(local)
         #expect(await eventually { there.string(forType: .string) == "hello from here" })
         #expect(link.offers.count == 1)
         #expect(link.fetches == 0)
@@ -91,14 +114,14 @@ import Testing
     @Test func imagesAndLongTextAreFetched() async throws {
         let here = pasteboard(), there = pasteboard()
         let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
-        let link = connect(local, remote)
+        let link = await connect(local, remote)
         let long = String(repeating: "long text ", count: 10_000)
         here.clearContents()
         let item = NSPasteboardItem()
         item.setString(long, forType: .string)
         item.setData(try image(side: 64), forType: .tiff)
         here.writeObjects([item])
-        local.pollNow()
+        await poll(local)
         #expect(await eventually { there.types?.contains(.png) == true })
         #expect(link.fetches == 2)
         #expect(there.data(forType: .png) != nil)
@@ -115,10 +138,10 @@ import Testing
     @Test func largeTypesWaitForAPaste() async throws {
         let here = pasteboard(), there = pasteboard()
         let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
-        let link = connect(local, remote, rightPrefetch: .init(bytes: 0, wait: 1))
+        let link = await connect(local, remote, rightPrefetch: .init(bytes: 0, wait: 1))
         here.clearContents()
         here.setData(try image(side: 64), forType: .tiff)
-        local.pollNow()
+        await poll(local)
         #expect(await eventually { there.types?.contains(.png) == true })
         #expect(link.fetches == 0)
         #expect(there.data(forType: .png) != nil)
@@ -132,10 +155,10 @@ import Testing
         for (prefetch, before) in [(SharedClipboard.Prefetch.localNetwork, 1), (.internet, 0)] {
             let here = pasteboard(), there = pasteboard()
             let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
-            let link = connect(local, remote, rightPrefetch: prefetch)
+            let link = await connect(local, remote, rightPrefetch: prefetch)
             here.clearContents()
             here.setString(big, forType: .string)
-            local.pollNow()
+            await poll(local)
             // 10 MB across: a loaded CI runner took over the usual 2 s.
             #expect(await eventually(seconds: 15) { there.types?.contains(.string) == true })
             #expect(link.fetches == before)
@@ -149,13 +172,13 @@ import Testing
     @Test func stuckFetchesDoNotHoldUpTheMainThread() async throws {
         let here = pasteboard(), there = pasteboard()
         let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
-        connect(local, remote, rightFetchHangs: true)
+        await connect(local, remote, rightFetchHangs: true)
         here.clearContents()
         let item = NSPasteboardItem()
         item.setString("short", forType: .string)
         item.setData(try image(side: 64), forType: .tiff)
         here.writeObjects([item])
-        local.pollNow()
+        await poll(local)
         #expect(await eventually { there.string(forType: .string) == "short" })
         let started = Date()
         #expect(there.data(forType: .png) == nil)
@@ -166,15 +189,15 @@ import Testing
     @Test func copiesDoNotComeBack() async {
         let one = pasteboard(), two = pasteboard()
         let first = SharedClipboard(pasteboard: one.name), second = SharedClipboard(pasteboard: two.name)
-        let forward = connect(first, second), backward = connect(second, first)
+        let forward = await connect(first, second), backward = await connect(second, first)
         one.clearContents()
         one.setString("only once", forType: .string)
-        first.pollNow()
+        await poll(first)
         #expect(await eventually { two.string(forType: .string) == "only once" })
         try? await Task.sleep(for: .milliseconds(100))
         let settled = forward.offers.count + backward.offers.count
-        second.pollNow()
-        first.pollNow()
+        await poll(second)
+        await poll(first)
         try? await Task.sleep(for: .milliseconds(100))
         // `first` offered it on both connections; `second` took the first to
         // arrive and passed it back on the other at most, where it stopped.
@@ -189,11 +212,11 @@ import Testing
         let a = pasteboard(), b = pasteboard(), c = pasteboard()
         let first = SharedClipboard(pasteboard: a.name), middle = SharedClipboard(pasteboard: b.name),
             last = SharedClipboard(pasteboard: c.name)
-        connect(first, middle)
-        connect(middle, last)
+        await connect(first, middle)
+        await connect(middle, last)
         a.clearContents()
         a.setData(try image(side: 32), forType: .tiff)
-        first.pollNow()
+        await poll(first)
         #expect(await eventually { c.types?.contains(.png) == true })
         #expect(c.data(forType: .png) != nil)
         #expect(b.data(forType: .png) != nil)
@@ -203,21 +226,21 @@ import Testing
         let here = pasteboard(), there = pasteboard()
         here.setString("copied before connecting", forType: .string)
         let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
-        connect(local, remote, leftSendsCurrent: true)
+        await connect(local, remote, leftSendsCurrent: true)
         #expect(await eventually { there.string(forType: .string) == "copied before connecting" })
     }
 
-    @Test func keepsPasswordsAndFilesLocal() {
+    @Test func keepsPasswordsAndFilesLocal() async {
         let board = pasteboard(), other = pasteboard()
         let local = SharedClipboard(pasteboard: board.name), remote = SharedClipboard(pasteboard: other.name)
-        let link = connect(local, remote)
+        let link = await connect(local, remote)
         board.clearContents()
         board.setString("secret", forType: .string)
         board.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
-        local.pollNow()
+        await poll(local)
         board.clearContents()
         board.writeObjects([URL(fileURLWithPath: "/tmp") as NSURL])
-        local.pollNow()
+        await poll(local)
         #expect(link.offers.isEmpty)
     }
 
@@ -225,14 +248,14 @@ import Testing
     @Test func staleFetchesFail() async throws {
         let board = pasteboard(), other = pasteboard()
         let local = SharedClipboard(pasteboard: board.name), remote = SharedClipboard(pasteboard: other.name)
-        let link = connect(local, remote)
+        let link = await connect(local, remote)
         board.clearContents()
         board.setData(try image(side: 16), forType: .tiff)
-        local.pollNow()
+        await poll(local)
         let old = try #require(link.offers.first)
         board.clearContents()
         board.setData(try image(side: 24), forType: .tiff)
-        local.pollNow()
+        await poll(local)
         let peer = try #require(link.left)
         let data: Data? = await withCheckedContinuation { continuation in
             peer.provide(offerID: old.offerID, item: 0, type: NSPasteboard.PasteboardType.png.rawValue) {
@@ -246,10 +269,10 @@ import Testing
     @Test func pasteFailsWhenTheOtherMacIsGone() async throws {
         let here = pasteboard(), there = pasteboard()
         let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
-        let link = connect(local, remote, rightPrefetch: .init(bytes: 0, wait: 1))
+        let link = await connect(local, remote, rightPrefetch: .init(bytes: 0, wait: 1))
         here.clearContents()
         here.setData(try image(side: 16), forType: .tiff)
-        local.pollNow()
+        await poll(local)
         #expect(await eventually { there.types?.contains(.png) == true })
         link.left?.leave()
         local.waitUntilIdle()
@@ -263,17 +286,17 @@ import Testing
     @Test func sameContentsAgainAreNotACopy() async {
         let here = pasteboard(), there = pasteboard()
         let local = SharedClipboard(pasteboard: here.name), remote = SharedClipboard(pasteboard: there.name)
-        let link = connect(local, remote)
+        let link = await connect(local, remote)
         here.clearContents()
         here.setString("round trip", forType: .string)
-        local.pollNow()
+        await poll(local)
         #expect(await eventually { there.string(forType: .string) == "round trip" })
         there.clearContents()
         there.setString("round trip", forType: .string)
-        remote.pollNow()
+        await poll(remote)
         here.clearContents()
         here.setString("round trip", forType: .string)
-        local.pollNow()
+        await poll(local)
         remote.waitUntilIdle()
         #expect(link.offers.count == 1)
     }
