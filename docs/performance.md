@@ -337,6 +337,34 @@ queuing-delay signal, one run each:
 
 ## A strip stuck after loss (M6, macOS 27, network loopback, simulated loss)
 
+### Viewer recovery and overlapping decodes (0.35.2)
+
+A repeated fragment used to restart the 300 ms quiet period even when the
+receiver already held that fragment. A repeated tail of a large partial
+after 50 ms without new data now asks for a refresh under the existing
+request rate limit. The partial can still finish. Two adjacent captures can
+now gather concurrently, with the original 33 ms deadline for each. A ready
+capture carries forward older dirty strips and goes straight to presentation.
+
+Measured on the M6 with the Debug app, four HEVC strips, UDP loopback and a
+3840×2160 virtual desktop scrolling a 1600×900 pt text window. The viewer
+was full screen on the physical display. Each run lasted 20 s. Values are
+medians of the viewer's one-second p50/p95 readings after the first three
+reports, in ms. The clean-link comparison used two runs per version. The
+0.1% random receive-loss comparison used one run per version.
+
+| Receive loss | Capture → presented before | After | Hold before | After |
+|---|---:|---:|---:|---:|
+| None injected | 20.06 / 25.60 | 19.98 / 25.16 | 0.02 / 0.04 | 0.02 / 0.04 |
+| 0.1% | 20.06 / 28.21 | 20.16 / 27.36 | 0.02 / 1.59 | 0.02 / 0.17 |
+
+An exploratory run capturing the viewer's own full-screen display gave
+21.36 / 28.60 ms before and 24.53 / 38.28 ms after. The picture and frame
+rate varied with the captured viewer. The separate-display measurement above
+keeps the workload independent of presentation.
+
+### Earlier recovery measurements
+
 A desktop strip sometimes stopped moving for a second or more while the
 others went on. The host sends a strip only when it changes, and the viewer
 learned of a loss only from the next frame of the same strip; a keyframe a

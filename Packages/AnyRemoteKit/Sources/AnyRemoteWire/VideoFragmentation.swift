@@ -158,7 +158,16 @@ public struct VideoReassembler: Sendable {
 
     public var pendingFrameCount: Int { partials.count }
 
+    public enum FragmentProgress: Equatable, Sendable {
+        case ignored, accepted, repeatedPendingTail(fragmentCount: Int)
+    }
+
+    /// How the most recent datagram affected reassembly, including while
+    /// there are no completed or dropped frames to report.
+    public private(set) var fragmentProgress: FragmentProgress = .ignored
+
     public mutating func accept(_ datagram: Data) throws -> Output {
+        fragmentProgress = .ignored
         var reader = ByteReader(datagram)
         let header = try VideoFragmenter.readHeader(&reader)
         let sequenceNumber = header.frameSequence
@@ -170,7 +179,10 @@ public struct VideoReassembler: Sendable {
             guard partial.datagrams.count == fragmentCount else {
                 throw WireError.invalidField("inconsistent fragment count")
             }
-            if partial.datagrams[index] != nil { return .empty }
+            if partial.datagrams[index] != nil {
+                if index == fragmentCount - 1 { fragmentProgress = .repeatedPendingTail(fragmentCount: fragmentCount) }
+                return .empty
+            }
         }
         guard fragmentCount <= maximumFragmentsPerFrame, datagram.count <= maximumPendingBytes else {
             throw WireError.oversized
@@ -190,6 +202,7 @@ public struct VideoReassembler: Sendable {
 
         let complete = partials[sequenceNumber, default: Partial(fragmentCount: fragmentCount)].append(datagram, at: index)
         retainedBytes += datagram.count
+        fragmentProgress = .accepted
         guard complete else {
             return dropped == 0 ? .empty : Output(frames: [], droppedFrameCount: dropped)
         }

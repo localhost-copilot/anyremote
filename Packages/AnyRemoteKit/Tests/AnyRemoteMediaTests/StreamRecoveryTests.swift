@@ -8,6 +8,37 @@ import Testing
 /// waiting for the picture to change again (one desktop strip stuck while
 /// the others moved).
 @Suite(.serialized) struct StreamRecoveryTests {
+    @Test func adjacentCapturesCanFinishOutOfDecodeOrder() {
+        var gather = StripGather<String>()
+        #expect(gather.insert("a0", time: 1, mask: 3, bit: 1).startTimer)
+        #expect(gather.insert("b0", time: 2, mask: 3, bit: 1).ready.isEmpty)
+        #expect(gather.insert("a1", time: 1, mask: 3, bit: 2).ready == ["a0", "a1"])
+        #expect(gather.insert("b1", time: 2, mask: 3, bit: 2).ready == ["b0", "b1"])
+        #expect(gather.expire(1).isEmpty)
+        #expect(gather.incompleteCount == 0)
+    }
+
+    @Test func newerDirtyUpdateCarriesOlderStripsAndLateRepairIsImmediate() {
+        var gather = StripGather<String>()
+        _ = gather.insert("a0", time: 1, mask: 3, bit: 1)
+        #expect(gather.insert("b2", time: 2, mask: 4, bit: 4).ready == ["a0", "b2"])
+        #expect(gather.incompleteCount == 1)
+        #expect(gather.insert("a1", time: 1, mask: 3, bit: 2).ready == ["a1"])
+        #expect(gather.expire(1).isEmpty)
+    }
+
+    @Test func incompleteCapturesKeepTheirOwnDeadlineAndBound() {
+        var gather = StripGather<Int>()
+        _ = gather.insert(1, time: 1, mask: 3, bit: 1)
+        _ = gather.insert(2, time: 2, mask: 3, bit: 1)
+        let third = gather.insert(3, time: 3, mask: 3, bit: 1)
+        #expect(third.ready == [1])
+        #expect(third.startTimer)
+        #expect(gather.expire(1).isEmpty)
+        #expect(gather.expire(2) == [2])
+        #expect(gather.insert(4, time: 3, mask: 3, bit: 2).ready == [3, 4])
+    }
+
     // A long delay, so a loaded machine can't stretch the gaps between the
     // frames below into pauses; the checks wait for the resends to come.
 
@@ -80,6 +111,33 @@ import Testing
         #expect(requests.value > before)
         // Not while the rest may still be on its way.
         #expect(HostClock.nowNanos() - sentPart >= 250_000_000)
+    }
+
+    @Test func trailingProbeKeepsTheMissingDeltaDecodable() async throws {
+        let frames = try await Self.encodedFrames(count: 2, keyframes: false)
+        try #require(!frames[1].isKeyframe)
+        let requests = Counter()
+        let decoded = Counter()
+        let receiver = WindowStreamReceiver(streamID: 1, onFrame: { _ in decoded.increment() },
+                                            onKeyframeRequest: { requests.increment() })
+        defer { receiver.close() }
+        receiver.receive(try Self.datagrams(frames[0]))
+        try await Self.waitFor { decoded.value == 1 }
+        // Let the initial attach request's rate limit expire.
+        try await Task.sleep(for: .milliseconds(120))
+        let parts = try VideoFragmenter.fragment(frames[1].serialized(), streamID: 1,
+                                                frameSequence: frames[1].sequence,
+                                                maximumDatagramSize: VideoFragmentHeader.size + 1)
+        try #require(parts.count > TrailingFrameResend.wholeFrameDatagrams)
+        let before = requests.value
+        receiver.receive(Array(parts.dropFirst()))
+        try await Task.sleep(for: .milliseconds(65))
+        receiver.receive([parts[parts.count - 1]])
+        try await Self.waitFor { requests.value > before }
+        #expect(requests.value > before)
+        receiver.receive([parts[0]])
+        try await Self.waitFor { decoded.value == 2 }
+        #expect(decoded.value == 2)
     }
 
     /// The next keyframe waits for the link to carry those sent; strips that

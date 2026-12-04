@@ -868,7 +868,7 @@ open AnyRemote.xcodeproj            # or build from the command line:
 xcodebuild -project AnyRemote.xcodeproj -scheme AnyRemote -configuration Debug \
     -derivedDataPath build CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
 
-swift test --package-path Packages/AnyRemoteKit     # 207 tests, including opt-in cases
+swift test --package-path Packages/AnyRemoteKit     # 211 tests, including opt-in cases
 ANYREMOTE_TEST_HERDR=1 swift test --package-path Packages/AnyRemoteKit --filter HerdrBridgeTests
 swift build -c release --package-path Packages/AnyRemoteKit --product anyremote-bench
 Packages/AnyRemoteKit/.build/release/anyremote-bench --network --synthetic 940x700 --seconds 6

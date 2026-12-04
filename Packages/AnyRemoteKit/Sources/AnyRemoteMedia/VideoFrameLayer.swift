@@ -7,6 +7,63 @@ import QuartzCore
 
 private let log = Logger(subsystem: "com.localhost-copilot.anyremote", category: "Render")
 
+/// Decoder callbacks from adjacent captures can overlap. A complete capture
+/// can present immediately, carrying forward any older dirty-strip updates.
+struct StripGather<Frame> {
+    private struct Batch {
+        let time: UInt64
+        let mask: UInt8
+        var arrived: UInt8 = 0
+        var frames: [Frame] = []
+    }
+    private var pending: [Batch] = []
+    private var resolved: UInt64?
+    private(set) var incompleteCount = 0
+
+    mutating func insert(_ frame: Frame, time: UInt64, mask: UInt8, bit: UInt8)
+        -> (ready: [Frame], startTimer: Bool) {
+        if let resolved, time <= resolved { return ([frame], false) }
+        let index = pending.firstIndex { $0.time >= time } ?? pending.count
+        let isNew = index == pending.count || pending[index].time != time
+        if isNew { pending.insert(Batch(time: time, mask: mask), at: index) }
+        pending[index].frames.append(frame)
+        pending[index].arrived |= bit
+        if pending[index].arrived & pending[index].mask == pending[index].mask {
+            return (release(through: index), false)
+        }
+        if pending.count > 2 {
+            return (release(through: 0), isNew && index != 0)
+        }
+        return ([], isNew)
+    }
+
+    mutating func expire(_ time: UInt64) -> [Frame] {
+        guard let index = pending.firstIndex(where: { $0.time == time }) else { return [] }
+        return release(through: index)
+    }
+
+    private mutating func release(through index: Int) -> [Frame] {
+        resolved = pending[index].time
+        if index == 0 {
+            let batch = pending.removeFirst()
+            if batch.arrived & batch.mask != batch.mask { incompleteCount += 1 }
+            return batch.frames
+        }
+        let released = pending[...index]
+        // Missing older strips covered by newer updates do not tear the picture.
+        var covered = UInt8(0)
+        var missing = UInt8(0)
+        for batch in released.reversed() {
+            covered |= batch.arrived
+            missing |= batch.mask & ~covered
+        }
+        if missing != 0 { incompleteCount += 1 }
+        let frames = released.flatMap(\.frames)
+        pending.removeFirst(index + 1)
+        return frames
+    }
+}
+
 private final class OnceFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var claimed = false
@@ -236,15 +293,13 @@ public final class VideoFrameLayer: CAMetalLayer, @unchecked Sendable {
     // Strips (under `lock`): the latest of each, and the host frame being gathered.
     private var strips: [Int: DecodedFrame] = [:]
     private var stripCanvas = (width: 0, height: 0)
-    private var gathering: (time: UInt64, mask: UInt8, arrived: UInt8, frames: [DecodedFrame])?
+    private var canvasChangedAt: UInt64 = 0
+    private var gathering = StripGather<DecodedFrame>()
     /// How long a host frame's strips wait for the rest before showing without
-    /// them. The host sends one frame's strips before the next frame's, so a
-    /// strip still missing then was lost; the wait only covers the spread of
+    /// them. The wait covers the spread of
     /// the strips' encode, transit and decode (a 10 ms wait cut 4K full-screen
     /// motion short and showed strips of two frames together).
     private static let gatherTimeout: UInt64 = 33_000_000
-    /// Host frames shown without all their strips (under `lock`).
-    private var incompleteCount = 0
     private var targetSize: CGSize?
     private var overlay: MTLTexture? // under `lock`
 
@@ -336,7 +391,7 @@ public final class VideoFrameLayer: CAMetalLayer, @unchecked Sendable {
     public var incompleteFrames: Int {
         lock.lock()
         defer { lock.unlock() }
-        return incompleteCount
+        return gathering.incompleteCount
     }
 
     /// Thread-safe. Strips of a tiled stream (from every strip's receiver)
@@ -353,9 +408,17 @@ public final class VideoFrameLayer: CAMetalLayer, @unchecked Sendable {
     }
 
     private func schedule(_ picture: Picture) {
+        lock.lock()
+        scheduleLocked(picture)
+        lock.unlock()
+    }
+
+    /// Commit and enqueue in the same order across independent decoder queues.
+    private func scheduleLocked(_ picture: Picture) {
         let displayTime = remoteClock?.localTime(fromSender: picture.lead.captureTimeNanos)
         let due = pacer.due(displayTime: displayTime, decoded: picture.lead.decodedTimeNanos)
-        add(picture, due: due ?? picture.lead.decodedTimeNanos, paced: true)
+        waiting.append((picture, due ?? picture.lead.decodedTimeNanos, true))
+        renderQueue.async { self.pump() }
     }
 
     /// Redraws the most recent picture, e.g. after the layer was resized.
@@ -437,55 +500,21 @@ public final class VideoFrameLayer: CAMetalLayer, @unchecked Sendable {
     private func gather(_ frame: DecodedFrame, tile: EncodedVideoFrame.Tile) {
         let time = frame.captureTimeNanos
         let bit = UInt8(1) << tile.index
-        var ready: [[DecodedFrame]] = []
-        var startedGathering = false
         lock.lock()
-        if var current = gathering, current.time == time {
-            current.arrived |= bit
-            current.frames.append(frame)
-            gathering = current
-        } else if gathering == nil || time > gathering!.time {
-            // A newer host frame: the previous one shows with what arrived.
-            if let previous = gathering {
-                ready.append(previous.frames)
-                incompleteCount += 1
-            }
-            gathering = (time, tile.mask, bit, [frame])
-            startedGathering = true
-        } else {
-            // A straggler from an older host frame.
-            ready.append([frame])
-        }
-        if let current = gathering, current.arrived & current.mask == current.mask {
-            ready.append(current.frames)
-            gathering = nil
-        }
-        let pictures = ready.compactMap(commitLocked)
+        let result = gathering.insert(frame, time: time, mask: tile.mask, bit: bit)
+        if let picture = commitLocked(result.ready) { scheduleLocked(picture) }
         lock.unlock()
-        pictures.forEach(schedule)
-        if startedGathering, gathering(isStillAt: time) {
+        if result.startTimer {
             renderQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(Self.gatherTimeout))) { [weak self] in
                 self?.gatherTimedOut(time)
             }
         }
     }
 
-    private func gathering(isStillAt time: UInt64) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return gathering?.time == time
-    }
-
     private func gatherTimedOut(_ time: UInt64) {
         lock.lock()
-        var picture: Picture?
-        if let current = gathering, current.time == time {
-            gathering = nil
-            incompleteCount += 1
-            picture = commitLocked(current.frames)
-        }
+        if let picture = commitLocked(gathering.expire(time)) { scheduleLocked(picture) }
         lock.unlock()
-        if let picture { schedule(picture) }
     }
 
     /// Under `lock`. Stores strips (unless newer ones are stored) and returns the whole picture.
@@ -495,8 +524,10 @@ public final class VideoFrameLayer: CAMetalLayer, @unchecked Sendable {
             guard let tile = frame.tile else { continue }
             let canvas = (width: frame.pixelWidth, height: Int(tile.canvasHeight))
             if canvas != stripCanvas {
+                guard frame.captureTimeNanos >= canvasChangedAt else { continue }
                 // A new size: strips of the old one no longer fit.
                 stripCanvas = canvas
+                canvasChangedAt = frame.captureTimeNanos
                 strips = [:]
             }
             let index = Int(tile.index)

@@ -272,13 +272,14 @@ public final class WindowStreamReceiver: @unchecked Sendable {
     /// lost its last update, or whose request the host turned down while its
     /// last keyframe might still be on its way, stayed stale until it changed.
     private var checkScheduled = false
+    private var lastFragmentProgress: UInt64 = 0
     private var closed = false
     private static let checkInterval: DispatchTimeInterval = .milliseconds(100)
     /// After this many requests in a row, ask once a second (a stream the
     /// host has nothing to send for, like a strip of a picture too small for it).
     private static let quickRequests = 20
     private static let slowRequestInterval: UInt64 = 1_000_000_000
-    /// A part-received frame with no datagram of the stream for this long
+    /// A part-received frame with no new fragment of the stream for this long
     /// lost the rest (the host sends a pausing stream's last frame again,
     /// `TrailingFrameResend`). Kept: it still completes if the rest comes.
     private static let partialQuietTime: UInt64 = 300_000_000
@@ -340,14 +341,15 @@ public final class WindowStreamReceiver: @unchecked Sendable {
     }
 
     public func receive(_ datagrams: [Data]) {
+        let receivedAt = HostClock.nowNanos()
         lock.lock()
-        progress.lastDatagram = HostClock.nowNanos()
+        progress.lastDatagram = receivedAt
         lock.unlock()
         queue.async { [self] in
             lock.lock()
             progress.busySince = HostClock.nowNanos()
             lock.unlock()
-            for datagram in datagrams { process(datagram) }
+            for datagram in datagrams { process(datagram, receivedAt: receivedAt) }
             lock.lock()
             progress.busySince = nil
             lock.unlock()
@@ -377,12 +379,11 @@ public final class WindowStreamReceiver: @unchecked Sendable {
         guard !closed else { return }
         let now = HostClock.nowNanos()
         lock.lock()
-        let lastDatagram = progress.lastDatagram
         let requests = progress.keyframeRequests
         lock.unlock()
         // A frame still arriving may be the keyframe: no request over it.
         let pending = reassembler.pendingFrameCount > 0
-        let quiet = pending && now - min(now, lastDatagram) >= Self.partialQuietTime
+        let quiet = pending && now - min(now, lastFragmentProgress) >= Self.partialQuietTime
         if (gate.awaitingKeyframe && !pending) || quiet {
             // A timer fires a little late or early; 10 ms either way is on time.
             let interval = requests < Self.quickRequests ? Self.keyframeRequestInterval : Self.slowRequestInterval
@@ -429,12 +430,23 @@ public final class WindowStreamReceiver: @unchecked Sendable {
         return nil
     }
 
-    private func process(_ datagram: Data) {
+    private func process(_ datagram: Data, receivedAt: UInt64) {
         let output: VideoReassembler.Output
         do {
             output = try reassembler.accept(datagram)
         } catch {
             return
+        }
+        switch reassembler.fragmentProgress {
+        case .accepted:
+            lastFragmentProgress = receivedAt
+        case let .repeatedPendingTail(count) where count > TrailingFrameResend.wholeFrameDatagrams:
+            // After a quiet spell this is likely the sender's trailing probe.
+            // Keep the partial and the decode gate intact: a delayed fragment
+            // can still complete the picture even after we ask for a refresh.
+            if receivedAt >= lastFragmentProgress + 50_000_000 { requestKeyframeIfDue() }
+        default:
+            break
         }
         if output.droppedFrameCount > 0 {
             stats.recordDropped(Int(output.droppedFrameCount))
