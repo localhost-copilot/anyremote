@@ -1,0 +1,10 @@
+{
+  "en": [
+    "Reduces momentary horizontal tearing when scrolling or switching windows on a remote desktop.",
+    "Recovers a missing strip sooner when a large desktop update loses a fragment just before the picture stops changing."
+  ],
+  "zh-Hans": [
+    "减少滚动远程桌面或切换窗口时，一条画面短暂落后于其他部分的现象。",
+    "大幅更新后画面随即静止时，如果有分片丢失，查看端可以更早刷新缺失的条带。"
+  ]
+}
